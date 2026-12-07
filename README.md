@@ -1,0 +1,80 @@
+# Pocket Tour
+
+**A retro pixel-art golf game with a real swing: swipe down, flick up, and your tempo and path shape every shot. A 3-hole round takes about three minutes.**
+
+### [▶ Play it here](https://nicobrand06.github.io/pocket-golf/)
+
+Works on phones (touch) and laptops (mouse, or hold and release Space). No install, no account. Progress saves in your browser.
+
+---
+
+## The problem
+
+Most casual browser golf games use a **slingshot**: drag back, let go. It's easy to learn, but every shot feels the same, and skill comes down to judging one drag distance.
+
+Console golf (PGA 2K-style swing sticks) gets the feeling right. **Tempo and swing path** decide the shot, so a smooth swing feels different from a rushed one, and a hook is something *you* did. That depth usually comes with 18-hole rounds, menus and downloads.
+
+**The goal:** bring that swing feel to the browser in a format that fits the gaps in a student's day: open a tab, play 3 holes in about 3 minutes in class, close it.
+
+## Who it's for
+
+College students on phones and laptops: short sessions, often one-handed, sometimes with the sound off.
+
+## Key product decisions & trade-offs
+
+| Decision | Why | Trade-off |
+|---|---|---|
+| **Swipe swing instead of slingshot** | Pull down = backswing (power), flick up = downswing. Downswing speed sets **tempo**; the flick's sideways drift sets **path**. One gesture carries three skills. | Harder to learn than a slingshot. A one-time hint overlay and forgiving tempo windows cover the first few swings. |
+| **Path → curve mapping with a dead zone** | Small, unintended drift (under 5°) is ignored, so a "straight" swipe really goes straight. Past that, curve ramps in smoothly and is capped, so a bad swing slices instead of leaving the course. All tunable in `data.js` (`pathDeadzone`, `pathRampDeg`, `curvePerDeg`). | Too big a dead zone and nobody learns to shape shots on purpose. Draw/fade buttons give deliberate shaping its own control. |
+| **Retro pseudo-3D (mode-7) view** | A behind-the-golfer view sells "real golf" far better than top-down, while running at 60 fps in plain JavaScript on a mid-range phone, with no engine or build step. | No true 3D terrain. Slopes on the green are shown with flowing dots instead. A bird's-eye map handles aiming around hazards. |
+| **3-hole rounds by default** | Matches the length of a session in class. Front 9 and Full 18 are there for longer breaks. | Fewer holes per round means each hole has to be varied and readable. Courses are generated with par 3/4/5 mixes and themed hazards. |
+| **Automatic tap-ins (≤ 2 ft)** | Putting out a 1-foot putt is busywork. The golfer walks up and knocks it in, and it still counts as a stroke. | Removes a (tiny) chance to miss. The distance is configurable (`PUTT.tapInFt`). |
+| **Swing Rank progression** | XP from playing unlocks 5 swing tiers (Weekend Hacker → Elite). Each one *looks* better and adds a modest perk (slightly wider tempo window, +1–4% distance). Progress you can see gives a reason to come back. | Perks have to stay small so skill still matters more than grinding. |
+| **One consistent pixel style** | Every sprite, the golfer, the ball and the UI share one pixel grid and palette rules, so the game reads as one world. A written style guide sits at the top of `render.js`. | The world, golfer and ball are drawn on that one grid; nothing is scaled. The golfer's swing runs on a 2D joint rig, with a `?swingsheet=1` debug page for checking every frame. |
+
+## Metrics I'd track
+
+- **Rounds per session**: is the 3-hole format the right length?
+- **% of started rounds that finish**: where do people quit (which hole, which shot type)?
+- **D1 / D7 retention**: does it become a habit between classes?
+- **Swing Rank progression**: time to each tier, and the share of players reaching tier 3+. Is progression motivating, or too slow?
+- Supporting: tempo/path distribution of swings (is the swing learnable?), the share of swings that use the keyboard vs. touch, shop purchases per round.
+
+## Playtest learnings
+
+[TO FILL]
+
+## Roadmap
+
+**Now**
+- Run playtests and fill in the learnings above
+- Tune tempo windows and the path dead zone from real swing data
+
+**Next**
+- Lightweight analytics for the metrics above
+- Daily challenge leaderboard (shareable score card)
+- More course themes and hole layouts
+
+**Later**
+- Async head-to-head: play the same 3 holes as a friend
+- Installable PWA with offline play
+- Accessibility pass: one-button swing mode, colour-blind-safe UI
+
+## How it was built
+
+Built with **[Claude Code](https://claude.com/claude-code)**. I acted as the PM: I wrote the specs, playtested every build, and made the design calls (the swing model, round length, progression, art direction). Claude Code wrote the implementation.
+
+**Tech:** vanilla JavaScript + `<canvas>`, no frameworks, no build step. It runs from `index.html` directly or from GitHub Pages.
+
+```
+index.html   page shell
+data.js      every tuning value (swing feel, clubs, physics, XP, shop, style constants)
+physics.js   ball flight, spin, bounce and roll
+course.js    procedural holes and themes
+render.js    pixel renderer (style guide at the top), golfer rig, UI primitives
+game.js      game flow, swing input, HUD, menus, saves
+```
+
+**Run locally:** open `index.html` in a browser. Add `?debug=1` for the tuning overlay, or `?swingsheet=1` to see every swing frame.
+
+**Saves:** stored in `localStorage` (`arcade_pockettour`, with a coin wallet `arcade_wallet` shared with my other arcade games).
