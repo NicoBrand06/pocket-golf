@@ -1664,7 +1664,8 @@ const Game = (() => {
     const w = Math.min(W - 24, 340 * fs / 2 + 60), x = W / 2 - w / 2;
     const n = round.holes.length;
     // height from the actual content; awards are trimmed if the screen is short
-    const fixed = 46 * fs + Math.ceil(n / 9) * 42 * fs + 23 * fs + (round.mode === 'daily' ? 12 * fs : 0) + round.unlocks.length * 11 * fs + btn + 10 * fs;
+    const ab = Math.round(btn * 0.8);   // ARCADE row under the main buttons
+    const fixed = 46 * fs + Math.ceil(n / 9) * 42 * fs + 23 * fs + (round.mode === 'daily' ? 12 * fs : 0) + round.unlocks.length * 11 * fs + btn + 10 * fs + ab + 4 * fs;
     const nAw = Math.max(0, Math.min(3, round.awards.length, Math.floor((H - 8 - fixed) / (9 * fs))));
     const h = Math.min(H - 8, fixed + nAw * 9 * fs);
     const y = Math.round(H / 2 - h / 2);
@@ -1680,7 +1681,8 @@ const Game = (() => {
     if (round.mode === 'daily') { T(round.dailyBest ? 'NEW DAILY BEST!' : 'DAILY BEST ' + fmtPar(save.daily[round.dateKey]), W / 2, yy, fs, COL.good, 'center'); yy += 12 * fs; }
     for (const u of round.unlocks) { T('UNLOCKED: ' + u, W / 2, yy, fs, COL.good, 'center'); yy += 11 * fs; }
     for (const a of round.awards.slice(0, nAw)) { T('* ' + a, W / 2, yy, L.ty.tiny, COL.warn, 'center'); yy += 9 * fs; }
-    const by = y + h - btn - fs * 5, bw = (w - fs * 18) / 2;
+    const aby = y + h - ab - fs * 5, by = aby - fs * 4 - btn, bw = (w - fs * 18) / 2;
+    button('arcade', W / 2 - bw / 2, aby, bw, ab, '{ ARCADE', { size: L.ty.tiny, onClick: goArcade });
     if (round.mode !== 'daily') button('again', x + fs * 6, by, bw, btn, 'PLAY AGAIN', { active: true, onClick: () => startRound(round.mode) });
     button('menu', round.mode !== 'daily' ? x + w - fs * 6 - bw : W / 2 - bw / 2, by, bw, btn, 'MENU', { onClick: () => { doFade(() => { screen = 'menu'; round = null; }); } });
   }
@@ -1690,15 +1692,19 @@ const Game = (() => {
     const { W, H, fs, btn } = L;
     R.ctx.fillStyle = 'rgba(5,6,20,0.6)'; R.ctx.fillRect(0, 0, W, H);
     const w = Math.min(W - 40, 220 * fs / 2 + 40), x = W / 2 - w / 2;
-    const h = btn * 4 + fs * 40, y = H / 2 - h / 2;
+    const h = btn * 4 + fs * 38, y = H / 2 - h / 2;   // title + 4 buttons (RESUME, SOUND, QUIT, ARCADE)
     R.panel(x, y, w, h, { unit: fs, fill: 'rgba(12,16,38,0.95)' });
     T('PAUSED', W / 2, y + fs * 5, L.ty.head, COL.gold, 'center');
     let by = y + fs * 20;
     button('resume', x + fs * 6, by, w - fs * 12, btn, 'RESUME', { active: true, onClick: () => { paused = false; } }); by += btn + fs * 4;
     button('sound', x + fs * 6, by, w - fs * 12, btn, 'SOUND: ' + (save.settings.sound ? 'ON' : 'OFF'), { onClick: toggleSound }); by += btn + fs * 4;
-    button('quit', x + fs * 6, by, w - fs * 12, btn, 'QUIT TO MENU', { onClick: () => { paused = false; screen = 'menu'; round = null; } });
+    button('quit', x + fs * 6, by, w - fs * 12, btn, 'QUIT TO MENU', { onClick: () => { paused = false; screen = 'menu'; round = null; } }); by += btn + fs * 4;
+    button('arcade', x + fs * 6, by, w - fs * 12, btn, '{ ARCADE', { onClick: goArcade });
   }
   function toggleSound() { save.settings.sound = !save.settings.sound; persist(); if (save.settings.sound) { Sound.ensure(); Sound.play('coin'); } }
+  // back to the Pocket Arcade hub. Full URL so it also works when the game is opened as a local file. Saves first.
+  const ARCADE_URL = 'https://nicobrand06.github.io/';
+  function goArcade() { persist(); location.href = ARCADE_URL; }
 
   // ================================================================ DRAW: MENU
   const themeUnlocked = id => save.owned.themes.includes(id);
@@ -1745,7 +1751,9 @@ const Game = (() => {
     const top = pad + safe.top;
     R.ctx.fillStyle = 'rgba(8,10,30,0.25)'; R.ctx.fillRect(0, 0, W, H);
     coinBadge(W - pad - safe.right, top);
-    button('snd', pad + safe.left, top, Math.max(btn * 1.6, R.measure('SND OFF', L.ty.tiny) + fs * 6), btn * 0.75, 'SND ' + (save.settings.sound ? 'ON' : 'OFF'), { size: L.ty.tiny, onClick: toggleSound });
+    const sndW = Math.max(btn * 1.6, R.measure('SND OFF', L.ty.tiny) + fs * 6);
+    button('snd', pad + safe.left, top, sndW, btn * 0.75, 'SND ' + (save.settings.sound ? 'ON' : 'OFF'), { size: L.ty.tiny, onClick: toggleSound });
+    button('arcade', pad + safe.left + sndW + pad / 2, top, R.measure('{ ARCADE', L.ty.tiny) + fs * 6, btn * 0.75, '{ ARCADE', { size: L.ty.tiny, onClick: goArcade });
     const twoCol = W > H * 1.25 && H < 720;
     let y, cw, x;
     if (twoCol) {
