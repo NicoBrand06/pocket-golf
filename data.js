@@ -8,6 +8,7 @@
    - DATA.SWING.tempo* .............. tempo window (FAST / PERFECT / SLOW)
    - DATA.SWING.path* ............... path window (DRAW / STRAIGHT / FADE ...)
    - DATA.CLUBS[].carry ............. club carry distances (yards)
+   - DATA.CLUB_SETS ................. club tiers (Rental .. Tour): distance, forgiveness, Spin Control
    - DATA.PUTT ...................... putting swipe + distance
    - DATA.PHYSICS / DATA.SURFACES ... ball flight, bounce and roll
    =========================================================================== */
@@ -29,7 +30,27 @@ const DATA = {
     tones: 3,                // shading tones per material: dark / base / light
     light: 'top-left',       // light direction for all shading
     ditherLevels: 16,        // translucency = 4x4 ordered dither, never alpha
-    fontScale: 2,            // UI text scale in game pixels (5x7 glyphs -> 10x14); 1 if the short side < 300
+  },
+
+  /* ---------------------------------------------------------------- AIM VIEW
+     The bird's-eye aim view opens zoomed on the landing spot. FULL HOLE shows
+     the whole hole; reopening the view always goes back to the zoom. */
+  AIMVIEW: {
+    spanYds: 40,             // yards framed across the short side of the map, centred on the landing ring
+  },
+
+  /* ---------------------------------------------------------------- TYPE
+     The only text sizes in the game. Each is a target cap height in CSS px;
+     it is turned into a whole-pixel font scale for the current pixel grid
+     (so sizes stay crisp), then kept in order tiny <= label <= head < big. */
+  TYPE: {
+    tiny: 9,                 // small labels (HI / LO, TAP MAP, sub-captions)
+    label: 13,               // normal labels, HUD, buttons
+    head: 20,                // screen titles, hole name
+    big: 40,                 // big moments: BIRDIE!, final score, PLAY
+    headMaxStep: 1.5,        // head is never more than this x label (keeps lines from colliding)
+    labelPerRows: 300,       // label scale is at most screen height (game px) / this: short screens get smaller text
+    bigPerRows: 80,          // same cap for the big size
   },
 
   /* ---------------------------------------------------------------- SWING */
@@ -61,8 +82,9 @@ const DATA = {
     // Path = angle (deg) of your upward flick from straight up.
     //   flick drifts RIGHT -> ball curves RIGHT (fade, then slice)
     //   flick drifts LEFT  -> ball curves LEFT  (draw, then hook)
-    pathDeadzone: 5,         // +/- degrees that still count as dead STRAIGHT (zero curve)
-    pathRampDeg: 6,          // past the dead zone, curve eases in smoothly over this many degrees
+    pathDeadzone: 2.5,       // +/- degrees that still count as dead STRAIGHT (zero curve). Small on purpose: a lazy swipe curves
+    pathSign: -1,            // full swings: flick drifting LEFT (out-to-in) = fade/slice, RIGHT (in-to-out) = draw/hook. +1 flips it
+    pathRampDeg: 2,          // past the dead zone, curve eases in over this many degrees (short, so 3-5 deg already bends a little)
     pathShapeMax: 15,        // DRAW/FADE up to this angle, HOOK/SLICE beyond
     pathMaxDeg: 40,          // clamp
     curvePerDeg: 95,         // sidespin rpm per degree past the dead zone  <- main curve amount
@@ -109,16 +131,37 @@ const DATA = {
     { id: 'SW', name: 'S WEDGE', carry: 96,  launch: 31.0, spin: 9800, err: 0.85, reticle: 3, sandWedge: true },
     { id: 'PT', name: 'PUTTER',  carry: 0,   launch: 0,    spin: 0,    err: 0.6,  putter: true },
   ],
+  /* ---- CLUB SETS (tiers): the whole bag. Everyone starts with RENTAL clubs.
+     dist:  x carry for every club          err:  x curve from a crooked swipe (bigger = less forgiving)
+     spinControl: how much of the spin ball you can use (0.15 = only the middle 15%, 1 = all of it) */
+  CLUB_SETS: [
+    { id: 'rental', name: 'RENTAL SET', price: 0,    dist: 0.94, err: 1.30, spinControl: 0.15 },
+    { id: 'club',   name: 'CLUB SET',   price: 400,  dist: 0.97, err: 1.12, spinControl: 0.45 },
+    { id: 'pro',    name: 'PRO SET',    price: 1200, dist: 1.00, err: 1.00, spinControl: 0.75 },
+    { id: 'tour',   name: 'TOUR SET',   price: 3000, dist: 1.02, err: 0.88, spinControl: 1.00 },
+  ],
   DRIVER_OFF_DECK: 0.9,      // driver from fairway/rough: x carry
   SAND_WEDGE_LIE: 0.92,      // SW from sand ignores most of the sand penalty
 
   /* -------------------------------------------------------------- SHAPING */
+  /* ---- SHOT SHAPE PAD: continuous. h = -1 full draw .. +1 full fade, v = -1 full low .. +1 full high.
+     Every value below is the effect at the EDGE of the pad; it scales linearly toward the center.
+     Swing-path error from the swipe is added on top of the chosen shape. */
   SHAPING: {
-    // side = sidespin rpm a straight swipe gets (curve only, no start-line change)
-    draw: { label: 'DRAW', side: -520, carry: 1.0,  spin: 0.9,  note: '+ROLL' },
-    fade: { label: 'FADE', side: 520,  carry: 0.97, spin: 1.1,  note: 'SOFT LAND' },
-    high: { label: 'HIGH', launch: 4.0,  spin: 1.12, carry: 0.96, note: 'STOPS FAST' },
-    low:  { label: 'LOW',  launch: -3.5, spin: 0.8,  carry: 0.98, note: 'LESS WIND' },
+    draw: { side: -620, carry: 1.0,  spin: 0.9 },     // side = sidespin rpm (curve only, no start-line change)
+    fade: { side: 620,  carry: 0.97, spin: 1.1 },
+    high: { launch: 4.5, spin: 1.12, carry: 0.95, wind: 1.3 },   // carries shorter, catches more wind
+    low:  { launch: -4,  spin: 0.75, carry: 0.98, wind: 0.65 },  // under the wind, less spin = rolls out more
+    dispersion: 0.3,     // swing error x (1 + this) at full shape (both axes maxed)
+    snap: 0.08,          // values closer than this to center snap to 0 (easy straight / normal)
+  },
+  /* ---- BALL SPIN PICKER: s = +1 full topspin (more roll) .. -1 full backspin (check / spin back) */
+  SPIN_PICK: {
+    maxRpm: 4200,        // landing spin at full authority on a full-spin club (wedge)
+    clubRef: 7000,       // a club's base spin / this = how much it can use (driver ~0.4, wedge 1)
+    clubMin: 0.3,
+    // how much of this range you may use = the club set's spinControl (CLUB_SETS)
+    flight: 0.12,        // small effect in the air: backspin flies a touch higher, topspin lower
   },
 
   /* -------------------------------------------------------------- PHYSICS */
@@ -137,6 +180,7 @@ const DATA = {
     bounceMinVz: 1.1,        // below this vertical speed the ball starts rolling
     spinCheck: 1.6,          // yd/s of speed removed per 1000rpm backspin on first bounce (x surface grip)
     spinBackMax: 0.25,       // max spin-back as a fraction of landing speed
+    topspinMax: 0.35,        // max extra release speed from topspin on the first bounce
     sideKick: 0.35,          // sideways kick on first bounce per 1000rpm sidespin
     slopeGravity: 1.0,
     maxRollTime: 22,
@@ -204,7 +248,6 @@ const DATA = {
   UPGRADES: [
     { id: 'dist',  name: 'CLUB DISTANCE', desc: '+2% CARRY PER LEVEL',   per: 0.02, max: 5, prices: [150, 300, 500, 800, 1200] },
     { id: 'forg',  name: 'FORGIVENESS',   desc: '-8% SWING ERROR',       per: 0.08, max: 5, prices: [120, 250, 450, 700, 1000] },
-    { id: 'spin',  name: 'SPIN GROOVES',  desc: '+7% BACKSPIN',          per: 0.07, max: 5, prices: [100, 200, 350, 550, 800] },
   ],
   BALLS: [
     { id: 'range',   name: 'RANGE BALL', desc: 'STANDARD',                 price: 0,   dist: 1.0,   spin: 1.0,  wind: 1.0,  color: '#ffffff' },

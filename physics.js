@@ -37,6 +37,7 @@ const Physics = (() => {
     ball.vy = Math.cos(h) * vh;
     ball.vz = shot.speed * Math.sin(la);
     ball.back = shot.back; ball.side = shot.side;
+    ball.check = shot.check || 0;   // player-chosen landing spin (rpm): + = backspin check, - = topspin release
     ball.sx = ball.x; ball.sy = ball.y; ball.sz = ball.z;
     ball.groundStart = (course || FLAT).heightAt(ball.x, ball.y);
     ball.phase = 'flight'; ball.t = 0; ball.carry = 0; ball.landed = false;
@@ -47,7 +48,7 @@ const Physics = (() => {
 
   function launchPutt(ball, speed, dir, course) {
     ball.vx = Math.sin(dir) * speed; ball.vy = Math.cos(dir) * speed; ball.vz = 0;
-    ball.back = 0; ball.side = 0;
+    ball.back = 0; ball.side = 0; ball.check = 0;
     ball.sx = ball.x; ball.sy = ball.y; ball.sz = ball.z;
     ball.phase = 'roll'; ball.t = 0; ball.carry = 0; ball.landed = true; ball.landX = ball.x; ball.landY = ball.y;
     ball.bounces = 1; ball.rollT = 0; ball.events = []; ball.putt = true; ball.holed = false;
@@ -151,9 +152,10 @@ const Physics = (() => {
     if (ball.bounces === 0) {
       const hv = Math.hypot(ball.vx, ball.vy);
       if (hv > 1e-4) {
-        const red = P.spinCheck * sp.grip * ball.back / 1000;
+        const red = P.spinCheck * sp.grip * (ball.back + (ball.check || 0)) / 1000;
         let nv = hv - red;
         if (nv < -hv * P.spinBackMax) nv = -hv * P.spinBackMax;
+        if (nv > hv * (1 + P.topspinMax)) nv = hv * (1 + P.topspinMax);   // topspin: releases forward, capped
         const k = nv / hv;
         const rX = ball.vy / hv, rY = -ball.vx / hv;
         ball.vx *= k; ball.vy *= k;

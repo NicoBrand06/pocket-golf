@@ -363,20 +363,70 @@ const Render = (() => {
     return c;
   }
   const DESIGN_H = { pine: 40, oak: 34, birch: 34, palm: 42, cactus: 30, bush: 10, scrub: 10, rock: 9, tuft: 6, grass: 11, flower: 6, firefly: 3, mushroom: 28, crystal: 20, lamp: 26, stake: 9, teemark: 3, yardflag: 24, island: 28 };
-  const sprCache = new Map(); let paintBudget = 0;
+  const perf = { map: 0, sprite: 0, golfer: 0, golferMs: 0, spriteMs: 0, mapMs: 0 };   // debug counters: expensive repaints (shown with ?debug=1)
+  /* Sprite cache. Heights snap to a ladder of sizes: every pixel up to 32 px, then steps of
+     about 3% (2 px from 64, 3 px from 96 ...). Each size is still painted on the game grid
+     and drawn 1:1, so it stays pixel-crisp; there are just far fewer sizes to paint.
+     Sizes a hole needs are painted ahead of time in spare frame time (prewarmSprites),
+     and old sizes are evicted least-recently-used once the cache holds SPR_MAX_PX pixels. */
+  const sprCache = new Map(); let paintBudget = 0, sprFrame = 0, sprPixels = 0;
+  const SPR_PAINTS_PER_FRAME = 4, SPR_MAX_PX = 6e6;
+  const sprSize = h => { h = Math.max(1, Math.round(h)); if (h <= 32) return h; const st = Math.floor(h / 32); return Math.round(h / st) * st; };
+  function paintSpriteSize(kind, H0, lv, key) {
+    SC = H0 / (DESIGN_H[kind] || 10);
+    perf.sprite++; const pt0 = performance.now();
+    const c = toCanvas(paintSprite(kind), lv);
+    perf.spriteMs += performance.now() - pt0;
+    c._u = sprFrame; sprPixels += c.width * c.height;
+    sprCache.set(key, c);
+    if (sprPixels > SPR_MAX_PX) evictSprites();
+    return c;
+  }
+  function evictSprites() {   // drop the least recently used quarter
+    const all = [...sprCache.entries()].sort((a, b) => a[1]._u - b[1]._u);
+    for (let i = 0; i < all.length && sprPixels > SPR_MAX_PX * 0.75; i++) {
+      const c = all[i][1]; if (c._u === sprFrame) continue;
+      sprCache.delete(all[i][0]); sprPixels -= c.width * c.height;
+    }
+  }
   function getSprite(kind, hpx, lv) {
-    const H0 = Math.max(1, Math.round(hpx));
+    const H0 = sprSize(hpx);
     let key = kind + '|' + H0 + '|' + lv, c = sprCache.get(key);
-    if (c) return c;
+    if (c) { c._u = sprFrame; return c; }
     if (paintBudget <= 0) {   // too many new sizes this frame: borrow the nearest cached size (drawn 1:1)
-      for (let d = 1; d <= 8; d++) for (const s2 of [H0 - d, H0 + d]) { c = sprCache.get(kind + '|' + s2 + '|' + lv); if (c) return c; }
+      for (let d = 1; d <= 12; d++) for (const s2 of [sprSize(H0 - d), sprSize(H0 + d)]) { c = sprCache.get(kind + '|' + s2 + '|' + lv); if (c) { c._u = sprFrame; return c; } }
     }
     paintBudget--;
-    if (sprCache.size > 3000) sprCache.clear();
-    SC = H0 / (DESIGN_H[kind] || 10);
-    c = toCanvas(paintSprite(kind), lv);
-    sprCache.set(key, c);
-    return c;
+    return paintSpriteSize(kind, H0, lv, key);
+  }
+  // Every sprite size the hole will need, seen from stations along the fairway, nearest the tee first.
+  let warmQ = [], warmKey = '', warmGen = 0;
+  function buildWarmQueue() {
+    const seen = new Set(), q = [], fogS = theme.fogStart, fogR = theme.fogEnd - theme.fogStart, pin = course.pin;
+    const add = (kind, hpx, f) => {
+      if (hpx < 0.8) return;
+      const H0 = sprSize(hpx), lv = Math.max(0, Math.min(3, Math.floor((f - fogS) / fogR * 4))), key = kind + '|' + H0 + '|' + lv;
+      if (!seen.has(key)) { seen.add(key); q.push([kind, H0, lv, key]); }
+    };
+    for (let y = -8; y < pin.y; y += 15) {
+      const cx = course.cx(Math.max(0, y)), hd = Math.atan2(pin.x - cx, pin.y - y);
+      const fx = Math.sin(hd), fy = Math.cos(hd), rx = Math.cos(hd), ry = -Math.sin(hd);
+      for (const sp of course.sprites) {
+        const dx = sp.x - cx, dy = sp.y - y, f = dx * fx + dy * fy;
+        if (f < 0.6 || f > 700 || Math.abs(dx * rx + dy * ry) > f * (bw / F) * 0.6 + 15) continue;
+        add(sp.kind, sp.h * F / f, f);
+      }
+    }
+    warmQ = q.reverse();   // pop() from the end = tee first
+  }
+  function prewarmSprites(ms) {
+    const k = warmGen + '|' + bw + '|' + F;
+    if (k !== warmKey) { warmKey = k; buildWarmQueue(); }
+    const t0 = performance.now();
+    while (warmQ.length && performance.now() - t0 < ms) {
+      const [kind, H0, lv, key] = warmQ.pop();
+      if (!sprCache.has(key)) paintSpriteSize(kind, H0, lv, key);
+    }
   }
   const cloudCache = new Map();
   function getCloud(k, hpx) {
@@ -684,12 +734,12 @@ const Render = (() => {
   }
 
   function buildSprites() {
-    sprCache.clear(); cloudCache.clear();
+    sprCache.clear(); cloudCache.clear(); sprPixels = 0; warmGen++;
   }
 
   // ------------------------------------------------------------- hole
   function setHole(c) {
-    course = c;
+    course = c; warmGen++;
     buildMinimap();
   }
 
@@ -698,18 +748,17 @@ const Render = (() => {
     let minX = Infinity, maxX = -Infinity;
     for (let y = -10; y < course.green.y + 20; y += 10) { const x = course.cx(y); minX = Math.min(minX, x); maxX = Math.max(maxX, x); }
     const pad = course.fwHalf + 26;
-    minimap = { x0: Math.max(g.x0, minX - pad), x1: Math.min(g.x1, maxX + pad), y0: -22, y1: course.green.y + course.green.ry + 22, cache: new Map() };
+    minimap = { x0: Math.max(g.x0, minX - pad), x1: Math.min(g.x1, maxX + pad), y0: -22, y1: course.green.y + course.green.ry + 22, cache: new Map(), tiles: new Map() };
   }
-  // rasterise the map at exactly w x h game pixels (sc = pixels per yard)
-  function mapCanvas(w, h, sc, rot) {
-    const m = minimap, key = w + 'x' + h + (rot ? 'r' : '');
-    let c = m.cache.get(key); if (c) return c;
+  // rasterise map pixels into d32 (w x h). Pixel (i, j) samples the world at
+  //   normal:  x = X0 + (i + .5) / sc,  y = Y1 - (j + .5) / sc
+  //   rot:     x = X0 + (j + .5) / sc,  y = Y0 + (i + .5) / sc   (tee left, green right)
+  // Trees are written straight into the pixels as round blobs (no fillRect per pixel).
+  function rasterMap(d32, w, h, sc, rot, X0, Y) {
     const g = course.grid;
-    c = document.createElement('canvas'); c.width = w; c.height = h;
-    const x = c.getContext('2d'), id = x.createImageData(w, h), d32 = new Uint32Array(id.data.buffer);
     for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
-      const wx = rot ? m.x0 + (j + 0.5) / sc : m.x0 + (i + 0.5) / sc;
-      const wy = rot ? m.y0 + (i + 0.5) / sc : m.y1 - (j + 0.5) / sc;
+      const wx = rot ? X0 + (j + 0.5) / sc : X0 + (i + 0.5) / sc;
+      const wy = rot ? Y + (i + 0.5) / sc : Y - (j + 0.5) / sc;
       const gi = Math.floor((wx - g.x0) / g.T), gj = Math.floor((wy - g.y0) / g.T);
       let idx;
       if (gi >= 0 && gj >= 0 && gi < g.tw && gj < g.th) idx = g.tex[gj * g.tw + gi];
@@ -718,18 +767,56 @@ const Render = (() => {
       if (s2 === SURF.GREEN || s2 === SURF.FAIRWAY) idx = Math.min(idx | 0, s2 * 8 + 7) + ((idx & 7) < 6 ? 1 : 0);
       d32[j * w + i] = pack(baseCols[idx] || [0, 0, 0]);
     }
-    x.putImageData(id, 0, 0);
-    const dk = css(rgb(theme.tree.dark)), md = css(rgb(theme.tree.mid));
+    const dk = pack(rgb(theme.tree.dark)), md = pack(rgb(theme.tree.mid));
     for (const t of course.trees) {   // trees as pixel blobs
-      const px = rot ? (t.y - m.y0) * sc : (t.x - m.x0) * sc, py = rot ? (t.x - m.x0) * sc : (m.y1 - t.y) * sc;
-      const r = Math.max(1, t.r * 0.9 * sc);
-      for (let yy = -Math.ceil(r); yy <= Math.ceil(r); yy++) for (let xx = -Math.ceil(r); xx <= Math.ceil(r); xx++) {
-        const e = Math.hypot(xx, yy); if (e > r) continue;
-        x.fillStyle = (xx + yy < -r * 0.3) ? md : dk; x.fillRect(Math.round(px) + xx, Math.round(py) + yy, 1, 1);
+      const px = rot ? (t.y - Y) * sc : (t.x - X0) * sc, py = rot ? (t.x - X0) * sc : (Y - t.y) * sc;
+      const r = Math.max(1, t.r * 0.9 * sc), rc = Math.ceil(r);
+      if (px < -r || py < -r || px > w + r || py > h + r) continue;   // off this canvas
+      const cx = Math.round(px), cy = Math.round(py);
+      for (let yy = -rc; yy <= rc; yy++) {
+        const Yp = cy + yy; if (Yp < 0 || Yp >= h) continue;
+        for (let xx = -rc; xx <= rc; xx++) {
+          const Xp = cx + xx; if (Xp < 0 || Xp >= w || Math.hypot(xx, yy) > r) continue;
+          d32[Yp * w + Xp] = (xx + yy < -r * 0.3) ? md : dk;
+        }
       }
     }
-    if (m.cache.size > 8) m.cache.clear();
-    m.cache.set(key, c); return c;
+  }
+  function newMapCanvas(w, h, sc, rot, X0, Y) {
+    perf.map++; const pt0 = performance.now();
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const x = c.getContext('2d'), id = x.createImageData(w, h);
+    rasterMap(new Uint32Array(id.data.buffer), w, h, sc, rot, X0, Y);
+    x.putImageData(id, 0, 0);
+    perf.mapMs += performance.now() - pt0;
+    return c;
+  }
+  // the whole hole at exactly w x h game pixels (sc = pixels per yard)
+  function mapCanvas(w, h, sc, rot) {
+    const m = minimap, key = w + 'x' + h + (rot ? 'r' : ''), cache = m.cache;
+    let c = cache.get(key); if (c) return c;
+    c = newMapCanvas(w, h, sc, rot, m.x0, rot ? m.y0 : m.y1);
+    if (cache.size > 8) cache.clear();
+    cache.set(key, c); return c;
+  }
+  // Zoomed map: one fixed pixel grid per hole and zoom scale (map pixel I covers world (I .. I+1) / sc),
+  // cut into tiles that are rasterised once and then only copied. Moving the aim just copies tiles.
+  const MAP_TILE = 128, MAP_TILES_MAX = 48;
+  function mapTile(sc, rot, tx, ty) {
+    const m = minimap, key = sc.toFixed(4) + (rot ? 'r' : '') + tx + ',' + ty;
+    let c = m.tiles.get(key);
+    if (c) { m.tiles.delete(key); m.tiles.set(key, c); return c; }   // most recently used goes last
+    const T = MAP_TILE;
+    // grid pixel (I, J): normal x = (I + .5)/sc, y = -(J + .5)/sc ; rot x = (J + .5)/sc, y = (I + .5)/sc
+    c = rot ? newMapCanvas(T, T, sc, true, ty * T / sc, tx * T / sc) : newMapCanvas(T, T, sc, false, tx * T / sc, -ty * T / sc);
+    if (m.tiles.size >= MAP_TILES_MAX) m.tiles.delete(m.tiles.keys().next().value);   // drop the least recently used
+    m.tiles.set(key, c); return c;
+  }
+  // draw grid pixels (I0, J0) .. (I0 + w, J0 + h) at (ox, oy)
+  function drawMapWindow(sc, rot, I0, J0, w, h, ox, oy) {
+    const T = MAP_TILE;
+    for (let ty = Math.floor(J0 / T); ty * T < J0 + h; ty++) for (let tx = Math.floor(I0 / T); tx * T < I0 + w; tx++)
+      bctx.drawImage(mapTile(sc, rot, tx, ty), ox + tx * T - I0, oy + ty * T - J0);
   }
 
   // ------------------------------------------------------------ camera
@@ -1192,6 +1279,7 @@ const Render = (() => {
   const bump = (t, a, b) => (t < a || t > b) ? 0 : Math.sin((t - a) / (b - a) * Math.PI);
   const J0 = () => TIERS[0].back[0][1];
 
+  const IDLE_QUIET_HZ = 10;
   function idleLife(p, t) {   // on an authored (GP) pose
     p[GI.px] += Math.sin(t * 1.3) * 0.6;              // small weight shifts
     p[GI.py] += Math.sin(t * 2.6) * 0.15;
@@ -1266,7 +1354,10 @@ const Render = (() => {
       }
       default: {
         if (a.idle === undefined) return T.back[0][1].slice();
-        const g = T.addrGP.slice(); idleLife(g, a.idle);
+        // between the waggle and the look the golfer only sways ~0.5 px a second: step that
+        // part at IDLE_QUIET_HZ so the cached picture is reused (the waggle stays at full rate)
+        const c = a.idle % 7, quiet = c < 0.4 || (c > 1.9 && c < 2.6) || c > 4.4;
+        const g = T.addrGP.slice(); idleLife(g, quiet ? Math.floor(a.idle * IDLE_QUIET_HZ) / IDLE_QUIET_HZ : a.idle);
         return toJoint(g, T.back[0][1]);
       }
     }
@@ -1449,7 +1540,7 @@ const Render = (() => {
     cap(LHp, LK, 5.4, 4.4, fPants, 10, true); cap(LK, LA, 4.3, 3.2, fPants, 10, true);
     shoe(LT, false, fShoes, 11);
     // hips + trail (near) leg
-    cap(add(P, sd, -2.5), add(P, sd, 5), eh, eh * 0.98, tPants, 12, true);
+    cap(add(P, sd, 1.5), add(P, sd, 5), eh * 0.72, eh * 0.98, tPants, 12, true);   // pelvis: a short taper into the shirt, no round seat below the hip line
     cap(THp, TK, 5.6, 4.5, tPants, 13, true); cap(TK, TA, 4.4, 3.3, tPants, 13, true);
     shoe(TT, true, tShoes, 14);
     // torso, belt, collar
@@ -1502,6 +1593,47 @@ const Render = (() => {
   }
   // Draw into the game buffer. (x,y) = feet in GAME pixels, hpx = standing height in game pixels.
   // Returns the solved rig (for the swing sheet).
+  /* Golfer cache. The rig is repainted only when the pose, look or size actually changes
+     (exact match), so a still golfer reuses the last picture. See IDLE_QUIET_HZ for the idle. */
+  const GOLF_CACHE_MAX = 8;
+  const golfCache = new Map();
+  function golferPainted(pose, look, hpx) {
+    const key = hpx + '|' + look.shirt + look.pants + look.shoes + look.hat + look.hatColor + look.shaft + look.head + look.club + '|' + pose.join(',');
+    let e = golfCache.get(key);
+    if (e) { golfCache.delete(key); golfCache.set(key, e); return e; }   // most recently used goes last
+    perf.golfer++; const pt0 = performance.now();
+    gcol.fill(0); gidb.fill(0);
+    const R = paintGolfer(pose, look, hpx);
+    outlineGolfer();
+    let c;
+    if (golfCache.size >= GOLF_CACHE_MAX) { const old = golfCache.keys().next().value; c = golfCache.get(old).c; golfCache.delete(old); }   // reuse the oldest canvas
+    if (!c || c.width !== GW || c.height !== GH) { c = document.createElement('canvas'); c.width = GW; c.height = GH; }
+    c.getContext('2d').putImageData(gImg, 0, 0);
+    perf.golferMs += performance.now() - pt0;
+    e = { c, R }; golfCache.set(key, e); return e;
+  }
+  // dithered ground shadow (no alpha), painted once per size, night colour and dither phase
+  const shadowCache = new Map();
+  function golferShadow(hpx, X0, Y0) {
+    const u = hpx / 100, rx = 30 * u, ry = Math.max(1.5, 4.5 * u), mx = Math.ceil(rx), my = Math.ceil(ry);
+    const night = !!(theme && theme.night), key = hpx + '|' + night + '|' + (X0 & 3) + (Y0 & 3);
+    let c = shadowCache.get(key);
+    if (!c) {
+      if (shadowCache.size > 64) shadowCache.clear();
+      c = document.createElement('canvas'); c.width = mx * 2 + 1; c.height = my * 2 + 1;
+      const x = c.getContext('2d');
+      x.fillStyle = night ? '#05060f' : '#14202a';
+      for (let j = -my; j <= my; j++) for (let i = -mx; i <= mx; i++) {
+        const e = (i / rx) ** 2 + (j / ry) ** 2; if (e > 1) continue;
+        const X = X0 + i, Y = Y0 + j;
+        if (BAYER[(Y & 3) * 4 + (X & 3)] < (e < 0.5 ? 7 : 4)) x.fillRect(i + mx, j + my, 1, 1);
+      }
+      shadowCache.set(key, c);
+    }
+    bctx.drawImage(c, X0 - mx, Y0 - my);
+  }
+  // Draw into the game buffer. (x,y) = feet in GAME pixels, hpx = standing height in game pixels.
+  // Returns the solved rig (for the swing sheet).
   function drawGolferAt(_g, x, y, hpx, pose, look, arc, _pixel, noShadow) {
     hpx = Math.round(hpx);
     if (hpx < 6) return null;
@@ -1511,22 +1643,11 @@ const Render = (() => {
       gcv = document.createElement('canvas'); gcv.width = cw; gcv.height = ch; gcx = gcv.getContext('2d');
       GW = cw; GH = ch; gImg = gcx.createImageData(cw, ch); gcol = new Uint32Array(gImg.data.buffer); gidb = new Uint8Array(cw * ch);
     }
-    gcol.fill(0); gidb.fill(0);
     gS = s; gOX = Math.round(85 * s) + 2; gOY = Math.round(170 * s) + 2;
     const xi = Math.round(x), yi = Math.round(y);
-    if (!noShadow) {   // dithered ground shadow (no alpha)
-      const u = hpx / 100, rx = 30 * u, ry = Math.max(1.5, 4.5 * u), cx = xi + 12 * u;
-      bctx.fillStyle = theme && theme.night ? '#05060f' : '#14202a';
-      for (let j = -Math.ceil(ry); j <= Math.ceil(ry); j++) for (let i = -Math.ceil(rx); i <= Math.ceil(rx); i++) {
-        const e = (i / rx) ** 2 + (j / ry) ** 2; if (e > 1) continue;
-        const X = Math.round(cx) + i, Y = yi + j;
-        if (BAYER[(Y & 3) * 4 + (X & 3)] < (e < 0.5 ? 7 : 4)) bctx.fillRect(X, Y, 1, 1);
-      }
-    }
-    const R = paintGolfer(pose, look, hpx);
-    outlineGolfer();
-    gcx.putImageData(gImg, 0, 0);
-    bctx.drawImage(gcv, xi - gOX, yi - gOY);
+    if (!noShadow) golferShadow(hpx, Math.round(xi + 12 * hpx / 100), yi);
+    const G = golferPainted(pose, look, hpx), R = G.R;
+    bctx.drawImage(G.c, xi - gOX, yi - gOY);
     if (arc && arc.length > 1) {   // swing arc on great swings: 1px dots, dithered fade
       for (let i = 1; i < arc.length; i++) {
         const a0 = arc[i - 1], a1 = arc[i];
@@ -1589,7 +1710,12 @@ const Render = (() => {
   }
 
   // ------------------------------------------------------------ frame
-  const items = [];
+  const items = [], itemPool = [];   // draw list, reusing the same objects every frame (no garbage)
+  function pushItem(f, sp, t) {
+    let o = itemPool[items.length];
+    if (!o) o = itemPool[items.length] = { f: 0, s: null, t: 0 };
+    o.f = f; o.s = sp; o.t = t; items.push(o);
+  }
   function drawWorld(scene) {
     const time = scene.time;
     setCamera(scene.cam);
@@ -1653,18 +1779,18 @@ const Render = (() => {
       if (f < 0.6 || f > 700) continue;
       const side = dx * crx + dy * cry;
       if (Math.abs(side) > f * (bw / F) * 0.6 + 15) continue;
-      items.push({ f, s, t: 0 });
+      pushItem(f, s, 0);
     }
     if (scene.golfer) {
       const gf = scene.golfer;
       const dx = gf.x - cam.x, dy = gf.y - cam.y;
-      items.push({ f: dx * cfx + dy * cfy, t: 1 });
+      pushItem(dx * cfx + dy * cfy, null, 1);
     }
-    items.push({ f: Math.max(0.3, (course.pin.x - cam.x) * cfx + (course.pin.y - cam.y) * cfy), t: 2 });
-    if (ball && scene.ballVisible) items.push({ f: (ball.x - cam.x) * cfx + (ball.y - cam.y) * cfy - 0.01, t: 3 });
+    pushItem(Math.max(0.3, (course.pin.x - cam.x) * cfx + (course.pin.y - cam.y) * cfy), null, 2);
+    if (ball && scene.ballVisible) pushItem((ball.x - cam.x) * cfx + (ball.y - cam.y) * cfy - 0.01, null, 3);
     items.sort((a, b) => b.f - a.f);
     const p = {};
-    paintBudget = 40;
+    paintBudget = SPR_PAINTS_PER_FRAME; sprFrame++;
     for (const it of items) {
       if (it.t === 0) {
         const s = it.s;
@@ -1703,7 +1829,8 @@ const Render = (() => {
       bctx.fillStyle = q.color;   // particles shrink instead of fading (no alpha)
       bctx.fillRect(Math.round(p.x - sz / 2), Math.round(p.y - sz / 2), sz, sz);
     }
-
+    // spare time this frame: paint sprite sizes this hole will need later
+    prewarmSprites(paintBudget < SPR_PAINTS_PER_FRAME ? 0.5 : 2);
   }
 
   const ballCache = new Map();
@@ -1877,12 +2004,26 @@ const Render = (() => {
     const ww = m.x1 - m.x0, wh = m.y1 - m.y0;
     const rot = !!data.rotate;   // tee on the left, green on the right (fills a landscape screen)
     const sw = rot ? wh : ww, sh = rot ? ww : wh;
-    const sc = Math.min(rect.w / sw, rect.h / sh);
-    const mw = Math.max(4, Math.floor(sw * sc)), mh = Math.max(4, Math.floor(sh * sc));
-    const ox = Math.round(rect.x + (rect.w - mw) / 2), oy = Math.round(rect.y + (rect.h - mh) / 2);
-    panel(ox - 2, oy - 2, mw + 4, mh + 4, { fill: '#0a0e20', unit: 1 });
-    bctx.drawImage(mapCanvas(mw, mh, sc, rot), ox, oy);
-    const map = rot ? (x, y) => [ox + (y - m.y0) * sc, oy + (x - m.x0) * sc] : (x, y) => [ox + (x - m.x0) * sc, oy + (m.y1 - y) * sc];
+    let sc, mw, mh, ox, oy, o = m;
+    if (data.view) {   // zoomed: data.view.span yards across the rect's short side, centred on (cx, cy); only the window is drawn
+      const v = data.view;
+      sc = Math.min(rect.w, rect.h) / v.span;
+      mw = Math.round(rect.w); mh = Math.round(rect.h); ox = Math.round(rect.x); oy = Math.round(rect.y);
+      const q = a => Math.round(a * sc) / sc;   // snap the origin to whole map pixels (no shimmer)
+      o = rot ? { x0: q(v.cx - mh / 2 / sc), y0: q(v.cy - mw / 2 / sc) } : { x0: q(v.cx - mw / 2 / sc), y1: q(v.cy + mh / 2 / sc) };
+      if (rot) o.y1 = o.y0; else o.y0 = o.y1;
+      panel(ox - 2, oy - 2, mw + 4, mh + 4, { fill: '#0a0e20', unit: 1 });
+      bctx.save(); bctx.beginPath(); bctx.rect(ox, oy, mw, mh); bctx.clip();
+      if (rot) drawMapWindow(sc, true, Math.round(o.y0 * sc), Math.round(o.x0 * sc), mw, mh, ox, oy);
+      else drawMapWindow(sc, false, Math.round(o.x0 * sc), Math.round(-o.y1 * sc), mw, mh, ox, oy);
+    } else {
+      sc = Math.min(rect.w / sw, rect.h / sh);
+      mw = Math.max(4, Math.floor(sw * sc)); mh = Math.max(4, Math.floor(sh * sc));
+      ox = Math.round(rect.x + (rect.w - mw) / 2); oy = Math.round(rect.y + (rect.h - mh) / 2);
+      panel(ox - 2, oy - 2, mw + 4, mh + 4, { fill: '#0a0e20', unit: 1 });
+      bctx.drawImage(mapCanvas(mw, mh, sc, rot), ox, oy);
+    }
+    const map = rot ? (x, y) => [ox + (y - o.y0) * sc, oy + (x - o.x0) * sc] : (x, y) => [ox + (x - o.x0) * sc, oy + (o.y1 - y) * sc];
     if (data.aim) {
       const a = map(data.ball.x, data.ball.y), b = map(data.aim.x, data.aim.y);
       pline(a[0], a[1], b[0], b[1], '#ffffff', 1);
@@ -1895,7 +2036,8 @@ const Render = (() => {
     const bp = map(data.ball.x, data.ball.y);
     ui.fillStyle = '#000000'; ui.fillRect(bp[0] - 1.5, bp[1] - 1.5, 3, 3);
     ui.fillStyle = '#ffffff'; ui.fillRect(bp[0] - 0.5, bp[1] - 0.5, 1, 1);
-    return { sc, map, unmap: rot ? (px, py) => [m.x0 + (py - oy) / sc, m.y0 + (px - ox) / sc] : (px, py) => [m.x0 + (px - ox) / sc, m.y1 - (py - oy) / sc] };
+    if (data.view) bctx.restore();
+    return { sc, map, unmap: rot ? (px, py) => [o.x0 + (py - oy) / sc, o.y0 + (px - ox) / sc] : (px, py) => [o.x0 + (px - ox) / sc, o.y1 - (py - oy) / sc] };
   }
 
   return {
@@ -1904,6 +2046,6 @@ const Render = (() => {
     text, measure, panel, coin, arrow, drawMinimap, rgb, css, mix,
     // W/H are in GAME pixels: the UI is laid out on the same grid as the world
     get W() { return bw; }, get H() { return bh; }, get PS() { return PS; }, get PX() { return PX; }, get bw() { return bw; }, get bh() { return bh; }, get F() { return F; },
-    get ctx() { return ctx; }, get theme() { return theme; },
+    get ctx() { return ctx; }, get theme() { return theme; }, perf,
   };
 })();

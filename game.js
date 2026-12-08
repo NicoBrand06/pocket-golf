@@ -26,9 +26,9 @@ const Game = (() => {
       version: DATA.VERSION,
       settings: { sound: false, hint: false, puttHint: false },
       stats: { rounds: 0, holes: 0, longestDrive: 0, bestToPar: null, purchases: 0, perfectStreak: 0 },
-      upgrades: { dist: 0, forg: 0, spin: 0 },
-      owned: { balls: ['range'], trails: ['none'], outfits: ['classic'], hats: ['cap', 'none'], skins: ['steel'], themes: ['coastal'] },
-      equip: { ball: 'range', trail: 'none', outfit: 'classic', hat: 'cap', skin: 'steel' },
+      upgrades: { dist: 0, forg: 0 },
+      owned: { clubs: ['rental'], balls: ['range'], trails: ['none'], outfits: ['classic'], hats: ['cap', 'none'], skins: ['steel'], themes: ['coastal'] },
+      equip: { clubs: 'rental', ball: 'range', trail: 'none', outfit: 'classic', hat: 'cap', skin: 'steel' },
       achievements: {}, daily: {}, quickPtr: {},
       theme: 'coastal', mode: 'quick',
       xp: 0, rankSeen: 0,
@@ -53,7 +53,16 @@ const Game = (() => {
       const raw = localStorage.getItem(DATA.STORAGE.wallet);
       if (raw) { const p = JSON.parse(raw); wallet = { version: 1, coins: Math.max(0, Math.floor(+p.coins || 0)) }; }
     } catch (e) { wallet = { version: 1, coins: 0 }; }
+    // Spin Grooves was removed (Spin Control now comes from the club set): refund what was spent on it
+    const grooves = save.upgrades.spin | 0;
+    if (grooves > 0) {
+      refundNote = [100, 200, 350, 550, 800].slice(0, grooves).reduce((a, b) => a + b, 0);
+      wallet.coins += refundNote;
+    }
+    delete save.upgrades.spin;
+    if (grooves > 0) persist();
   }
+  let refundNote = 0;
   function persist() {
     try { localStorage.setItem(DATA.STORAGE.save, JSON.stringify(save)); } catch (e) { /* private mode / full */ }
     try {
@@ -195,16 +204,18 @@ const Game = (() => {
   }
 
   // ================================================================ SHOT SETUP
+  // carry multiplier from the lie AND the club set in the bag (so auto club / aim know your real yardages)
   function lieMult(clubIdx, lie) {
     const c = CLUBS[clubIdx], sp = DATA.SURFACES[lie] || DATA.SURFACES[SURF.ROUGH];
     let m = sp.lie || 1;
     if ((lie === SURF.SAND || lie === SURF.BEACH) && c.sandWedge) m = DATA.SAND_WEDGE_LIE;
     if (c.id === 'DR' && lie !== SURF.TEE) m *= DATA.DRIVER_OFF_DECK;
-    return m;
+    return m * clubSet().dist;
   }
   const distTo = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   function equipped(list, id) { return list.find(x => x.id === id) || list[0]; }
   const ballItem = () => equipped(DATA.BALLS, save.equip.ball);
+  const clubSet = () => equipped(DATA.CLUB_SETS, save.equip.clubs);
   const upg = id => save.upgrades[id] * DATA.UPGRADES.find(u => u.id === id).per;
 
   // ---- player level & swing rank
@@ -236,7 +247,7 @@ const Game = (() => {
     const dPin = distTo(ball, hole.pin);
     const putting = lie === SURF.GREEN || (lie === SURF.FRINGE && dPin < 14);
     const keepClub = setup && round && round.mode === 'range' ? setup.club : null;
-    setup = { lie, putting, club: 0, aim: 0, aimManual: false, shapeH: 0, shapeV: 0, pred: null, aimHold: 0 };
+    setup = { lie, putting, club: 0, aim: 0, aimManual: false, shapeH: 0, shapeV: 0, spin: 0, pred: null, aimHold: 0 };
     setup.club = putting ? PUTTER : keepClub !== null && keepClub !== PUTTER ? keepClub : autoClub();
     autoAim();
     phase = 'aim'; phaseT = 0; swing = null; fast = false;
@@ -264,18 +275,29 @@ const Game = (() => {
     const over = Math.max(0, power - 1);
     let carry = c.carry * Math.min(power, 1) * (1 + over * S.overswingDistBonus);
     carry *= (1 - Math.abs(te) * S.tempoDistLoss) * lieMult(setup.club, lie) * (1 + upg('dist')) * b.dist * (1 + rank().dist);
-    let launch = c.launch, spin = c.spin * (sp.spin || 1) * b.spin * (1 + upg('spin')), side = pathEff * S.curvePerDeg;
-    const sh = DATA.SHAPING;
-    if (setup.shapeH < 0) { side += sh.draw.side; carry *= sh.draw.carry; spin *= sh.draw.spin; }
-    if (setup.shapeH > 0) { side += sh.fade.side; carry *= sh.fade.carry; spin *= sh.fade.spin; }
-    if (setup.shapeV > 0) { launch += sh.high.launch; spin *= sh.high.spin; carry *= sh.high.carry; }
-    if (setup.shapeV < 0) { launch += sh.low.launch; spin *= sh.low.spin; carry *= sh.low.carry; }
+    let launch = c.launch, spin = c.spin * (sp.spin || 1) * b.spin, side = pathEff * S.curvePerDeg;
+    // shot shape pad (continuous): each effect scales with how far the dot is from center
+    const sh = DATA.SHAPING, h = setup.shapeH, v = setup.shapeV;
+    const lerp1 = (k, edge) => 1 + (edge - 1) * k;
+    if (h < 0) { side += sh.draw.side * -h; carry *= lerp1(-h, sh.draw.carry); spin *= lerp1(-h, sh.draw.spin); }
+    if (h > 0) { side += sh.fade.side * h; carry *= lerp1(h, sh.fade.carry); spin *= lerp1(h, sh.fade.spin); }
+    if (v > 0) { launch += sh.high.launch * v; spin *= lerp1(v, sh.high.spin); carry *= lerp1(v, sh.high.carry); }
+    if (v < 0) { launch += sh.low.launch * -v; spin *= lerp1(-v, sh.low.spin); carry *= lerp1(-v, sh.low.carry); }
+    // ball spin picker: landing spin (+ topspin releases, - backspin checks), capped by Spin Control
+    const SP = DATA.SPIN_PICK;
+    const check = -setup.spin * SP.maxRpm * clamp(c.spin / SP.clubRef, SP.clubMin, 1);
+    spin *= 1 - setup.spin * SP.flight;
     side *= Math.pow(c.spin / 2600, S.loftCurveExp);   // so an iron slice still looks like a slice
     if (lie === SURF.ROUGH || lie === SURF.DEEP) launch += 1.5;
     if (perfect) carry *= 1 + S.perfectBonus;
-    return { speed: Physics.speedFor(c, carry), launch, dir: setup.aim, back: spin, side, carry };  // always starts on the aim line
+    return { speed: Physics.speedFor(c, carry), launch, dir: setup.aim, back: spin, side, carry, check };  // always starts on the aim line
   }
-  function windMul() { return ballItem().wind * (setup.shapeV < 0 ? 0.7 : setup.shapeV > 0 ? 1.2 : 1); }
+  function windMul() {
+    const sh = DATA.SHAPING, v = setup.shapeV;
+    return ballItem().wind * (v > 0 ? 1 + (sh.high.wind - 1) * v : 1 + (sh.low.wind - 1) * -v);
+  }
+  // Spin Control: how much of the full spin range the club set allows (0..1)
+  const spinControl = () => clubSet().spinControl;
 
   function predict(path) {
     const p = shotParams(1, 0, 0, false);
@@ -441,8 +463,10 @@ const Game = (() => {
     const raw = clamp(r.rawPath, -S.pathMaxDeg, S.pathMaxDeg);
     const a = Math.abs(raw);
     const over = Math.max(0, r.power - 1);
-    const errMult = (1 + over * S.overswingErrorMult) * c.err * Math.max(0.2, 1 - upg('forg'));
-    const eff = pathCurve(raw, putting ? PT.deadzone : S.pathDeadzone) * (putting ? 1 : errMult);
+    const shapeMag = Math.min(1, Math.hypot(setup.shapeH, setup.shapeV) / Math.SQRT2);
+    const errMult = (1 + over * S.overswingErrorMult) * c.err * clubSet().err * Math.max(0.2, 1 - upg('forg')) * (1 + shapeMag * DATA.SHAPING.dispersion);
+    // putts: the ball starts where the flick drifts. Full swings: out-to-in (drift left) slices, in-to-out (drift right) hooks
+    const eff = pathCurve(raw, putting ? PT.deadzone : S.pathDeadzone) * (putting ? 1 : errMult * S.pathSign);
     const tempoLabel = Math.abs(r.te) < 1e-6 ? 'PERFECT' : r.te < 0 ? 'FAST' : 'SLOW';
     const perfect = tempoLabel === 'PERFECT' && a <= S.perfectPathMax;
 
@@ -461,7 +485,7 @@ const Game = (() => {
     } else {
       params = shotParams(r.power, r.te, eff, perfect);
       // label from the TOTAL curve (swipe + chosen shape)
-      const shaped = setup.shapeH !== 0 ? Math.abs(DATA.SHAPING.draw.side) : 0;
+      const shaped = Math.abs(setup.shapeH) * Math.abs(DATA.SHAPING.draw.side);
       const hookRpm = S.curvePerDeg * (S.pathShapeMax - S.pathDeadzone - S.pathRampDeg / 2) * c.err + shaped;
       const sd = params.side / Math.pow(c.spin / 2600, S.loftCurveExp), as = Math.abs(sd);
       pathLabel = as < 120 ? 'STRAIGHT' : as <= hookRpm ? (sd < 0 ? 'DRAW' : 'FADE') : (sd < 0 ? 'HOOK' : 'SLICE');
@@ -804,13 +828,16 @@ const Game = (() => {
     for (let i = 0; i < 46; i++) { const a = i / 46 * TAU, s = 120 + Math.random() * 160; confetti.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 1.2 + Math.random() * 0.5, c, s: 3, rot: 0, spark: true }); }
     Sound.play('coin');
   }
+  // drop finished items in place (no new array every frame)
+  function keep(arr, ok) { let n = 0; for (let i = 0; i < arr.length; i++) if (ok(arr[i])) arr[n++] = arr[i]; arr.length = n; return arr; }
+  const alive = p => p.life > 0, confettiAlive = c => c.life > 0 && c.y < R.H + 20, popupAlive = p => p.t < 1.6;
   function updateFx(dt) {
     for (const p of particles) { p.vz -= p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; if (p.z < 0) { p.z = 0; p.vz *= -0.2; p.vx *= 0.5; p.vy *= 0.5; } p.life -= dt; }
-    particles = particles.filter(p => p.life > 0);
+    keep(particles, alive);
     for (const c of confetti) { c.vy += (c.spark ? 160 : 420) * dt; c.vx *= c.spark ? 0.97 : 0.985; c.x += c.vx * dt; c.y += c.vy * dt; c.life -= dt; c.rot += dt * 8; }
-    confetti = confetti.filter(c => c.life > 0 && c.y < R.H + 20);
-    fwQueue = fwQueue.map(t => t - dt); while (fwQueue.length && fwQueue[0] <= 0) { fwQueue.shift(); spawnFirework(); }
-    for (const p of popups) p.t += dt; popups = popups.filter(p => p.t < 1.6);
+    keep(confetti, confettiAlive);
+    for (let i = 0; i < fwQueue.length; i++) fwQueue[i] -= dt; while (fwQueue.length && fwQueue[0] <= 0) { fwQueue.shift(); spawnFirework(); }
+    for (const p of popups) p.t += dt; keep(popups, popupAlive);
     if (toasts.length) { toasts[0].t += dt; if (toasts[0].t > 3) toasts.shift(); }
     if (banner) { banner.t += dt; if (banner.t > banner.dur) banner = null; }
     flash = Math.max(0, flash - dt * 1.5); shake = Math.max(0, shake - dt);
@@ -866,12 +893,19 @@ const Game = (() => {
   let L = {};
   function layout() {
     const W = R.W, H = R.H, m = Math.min(W, H);
-    // everything is in game pixels; fs = whole-pixel font scale
-    const fs = m < 300 ? 1 : DATA.STYLE.fontScale;
-    const btn = Math.max(Math.round(46 / R.PS), Math.round(m * 0.115));
-    const pad = Math.max(Math.round(10 / R.PS), Math.round(m * 0.025));
+    // everything is in game pixels. Text uses only the DATA.TYPE sizes (whole-pixel font scales);
+    // fs = the label size, also the spacing unit, so gaps shrink with the text
+    const TY = DATA.TYPE, gp = 7 * R.PS;   // CSS px per font-scale step (glyphs are 7 px tall)
+    const sz = css => Math.max(1, Math.round(css / gp));
+    const label = Math.min(sz(TY.label), Math.max(1, Math.floor(H / TY.labelPerRows))), tiny = Math.min(label, sz(TY.tiny));   // short screens (phone landscape) get smaller text
+    const head = clamp(sz(TY.head), label, Math.max(label, Math.floor(label * TY.headMaxStep)));
+    const big = Math.max(head + 1, Math.min(sz(TY.big), Math.floor(H / TY.bigPerRows)));
+    const fs = label;
+    // controls: a comfortable thumb size in CSS px, whatever the pixel grid
+    const btn = Math.round(clamp(m * 0.115 * R.PS, 44, 58) / R.PS);
+    const pad = Math.round(clamp(m * 0.025 * R.PS, 8, 14) / R.PS);
     const sa = safeArea(), safe = { top: Math.ceil(sa.top / R.PS), bottom: Math.ceil(sa.bottom / R.PS), left: Math.ceil(sa.left / R.PS), right: Math.ceil(sa.right / R.PS) };
-    L = { W, H, fs, btn, pad, portrait: H > W * 1.1, safe };
+    L = { W, H, fs, btn, pad, portrait: H > W * 1.1, safe, ty: { tiny, label, head, big } };
     return L;
   }
   let safeCache = null, safeAt = 0;
@@ -898,14 +932,14 @@ const Game = (() => {
     while (size > 1 && Math.max(...String(label).split('\n').map(l => R.measure(l, size) + (opts.icon === 'coin' ? 8 * size : 0))) > w - 2 * u) size--;   // fit the label
     const col = opts.disabled ? '#6a7090' : opts.active ? '#1a1430' : opts.color || COL.text;
     const lines = String(label).split('\n');
-    const lh = 9 * size, sub = opts.sub ? 8 * Math.max(2, size - 1) : 0;
+    const lh = 9 * size, sub = opts.sub ? 8 * L.ty.tiny : 0;
     let ty = y + h / 2 - (lines.length * lh + sub) / 2 + size + (down ? u / 2 : 0);
     if (opts.icon === 'coin') {
       const tw = R.measure(lines[0], size) + 8 * size;
       R.coin(x + w / 2 - tw / 2, ty, size);
       R.text(lines[0], x + w / 2 - tw / 2 + 8 * size, ty, { size, color: col, shadow: !opts.active });
     } else lines.forEach((ln, i) => R.text(ln, x + w / 2, ty + i * lh, { size, color: col, align: 'center', shadow: !opts.active }));
-    if (opts.sub) R.text(opts.sub, x + w / 2, ty + lines.length * lh, { size: Math.max(2, size - 1), color: opts.active ? '#3a2a50' : COL.dim, align: 'center', shadow: false });
+    if (opts.sub) R.text(opts.sub, x + w / 2, ty + lines.length * lh, { size: L.ty.tiny, color: opts.active ? '#3a2a50' : COL.dim, align: 'center', shadow: false });
     return b;
   }
   function hitButton(x, y) {
@@ -927,6 +961,7 @@ const Game = (() => {
     if (b) {
       pressedBtn = b;
       if (b.opts.onHold) aimHoldDir = b.opts.holdDir || 0;
+      if (b.opts.onDrag) b.opts.onDrag(x, y);
       return;
     }
     pressedBtn = null;
@@ -944,6 +979,7 @@ const Game = (() => {
     if (e.pointerId !== activePointer) return;
     e.preventDefault();
     const [x, y] = pos(e);
+    if (pressedBtn) { if (pressedBtn.opts.onDrag) pressedBtn.opts.onDrag(x, y); return; }
     if (birds) { birdsMove(x, y); return; }
     if (swing && swing.mode === 'touch') swingMove(x, y);
   }
@@ -1001,10 +1037,13 @@ const Game = (() => {
       if (phase === 'aim') {
         if (k === 'ArrowUp') changeClub(-1);
         if (k === 'ArrowDown') changeClub(1);
-        if (k === 'd' || k === 'D') toggleShape('H', -1);
-        if (k === 'f' || k === 'F') toggleShape('H', 1);
-        if (k === 'h' || k === 'H') toggleShape('V', 1);
-        if (k === 'l' || k === 'L') toggleShape('V', -1);
+        if (k === 'd' || k === 'D') setShape(setup.shapeH - 0.25, setup.shapeV);
+        if (k === 'f' || k === 'F') setShape(setup.shapeH + 0.25, setup.shapeV);
+        if (k === 'h' || k === 'H') setShape(setup.shapeH, setup.shapeV + 0.25);
+        if (k === 'l' || k === 'L') setShape(setup.shapeH, setup.shapeV - 0.25);
+        if (k === 'w' || k === 'W') setSpin(setup.spin + 0.25);
+        if (k === 's' || k === 'S') setSpin(setup.spin - 0.25);
+        if (k === '0') { shotUI.spinX = 0; resetShot(); }
       }
       if (k === 'Enter' && phase === 'card') nextHoleOrEnd();
     } else if (screen === 'play' && paused && k === 'Escape') paused = false;
@@ -1040,11 +1079,114 @@ const Game = (() => {
     if (!setup.aimManual) autoAim(); else updatePrediction();
     snapCam();
   }
-  function toggleShape(axis, v) {
+  // ---- shot shape pad + ball spin picker (continuous values)
+  let shotUI = { open: false };
+  const snap0 = v => Math.abs(v) < DATA.SHAPING.snap ? 0 : v;
+  function setShape(h, v) {
     if (setup.putting) return;
-    const k = 'shape' + axis;
-    setup[k] = setup[k] === v ? 0 : v;
+    h = snap0(clamp(h, -1, 1)); v = snap0(clamp(v, -1, 1));
+    if (h === setup.shapeH && v === setup.shapeV) return;
+    setup.shapeH = h; setup.shapeV = v;
+    if (!setup.aimManual) autoAim(); else updatePrediction();   // reticle + preview line follow live
+  }
+  function setSpin(sv) {
+    if (setup.putting) return;
+    const m = spinControl();
+    sv = snap0(clamp(sv, -m, m));
+    if (sv === setup.spin) return;
+    setup.spin = sv;
     if (!setup.aimManual) autoAim(); else updatePrediction();
+  }
+  function resetShot() { setShape(0, 0); setSpin(0); }
+  const pct = v => Math.round(Math.abs(v) * 100);
+  // short readouts: never longer than "FADE HIGH" / "BACK 100%"
+  function shapeWords() {
+    const h = setup.shapeH, v = setup.shapeV;
+    const w = [h < 0 ? 'DRAW' : h > 0 ? 'FADE' : '', v > 0 ? 'HIGH' : v < 0 ? 'LOW' : ''].filter(Boolean).join(' ');
+    return w || 'STRAIGHT';
+  }
+  const spinWords = () => setup.spin === 0 ? 'NO SPIN' : (setup.spin > 0 ? 'TOP ' : 'BACK ') + pct(setup.spin) + '%';
+  // curved-arrow glyph: bends like the shot (draw curves right->left, fade left->right), taller when high, shorter when low.
+  // occupies 7u x 11u; x,y = top-left
+  function shapeGlyph(x, y, u, col) {
+    const h = setup.shapeH, v = setup.shapeV;
+    const ht = (8 + 2.5 * v) * u, y0 = y + 10.5 * u, pts = [];
+    for (let i = 0; i <= 8; i++) { const t = i / 8; pts.push([x + 3.5 * u - h * 2.5 * u + h * 5 * u * t * t, y0 - t * ht]); }
+    const lw = Math.max(1, Math.round(u * 0.75));
+    for (let i = 1; i < pts.length; i++) R.pline(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1], col, 0, lw);
+    const [tx, ty] = pts[pts.length - 1], [px2, py2] = pts[pts.length - 2];
+    const dx = tx - px2, dy = ty - py2, dl = Math.hypot(dx, dy) || 1, ux = dx / dl, uy = dy / dl;   // arrow head along the curve
+    for (const sgn of [-1, 1]) R.pline(tx, ty, tx - ux * 2.5 * u + -uy * sgn * 2 * u, ty - uy * 2.5 * u + ux * sgn * 2 * u, col, 0, lw);
+  }
+  // spin dot glyph: a ball with the dot where the spin is (7u x 7u)
+  function spinGlyph(x, y, u) {
+    const r = 3.3 * u, cx2 = x + 3.5 * u, cy2 = y + 3.5 * u;
+    R.disc(cx2, cy2, r, '#f4f4f4');
+    R.disc(cx2, cy2 - setup.spin * r * 0.6, Math.max(1, u * 1.1), setup.spin === 0 ? '#8a90a8' : setup.spin > 0 ? '#2fa858' : '#d8343e');
+  }
+  // badge by the club name: arrow + spin ball
+  function shotIcon(x, y, u) {
+    shapeGlyph(x, y - u, u, setup.shapeH === 0 && setup.shapeV === 0 ? COL.dim : COL.gold);
+    spinGlyph(x + 8 * u, y + 1.5 * u, u);
+  }
+  // the compact panel: collapsed chip, or chip + [shape pad | spin ball] + reset
+  function drawShotPanel(x, chipBottom, minTop) {
+    const { fs, btn, pad } = L, tiny = L.ty.tiny, ctx = R.ctx;
+    if (setup.putting) return;
+    const chipH = Math.round(btn * 0.62), chipW = Math.round(R.measure('SHOT }', tiny) + 12 * tiny + 10 * tiny);
+    const cy = chipBottom - chipH;
+    button('shotChip', x, cy, chipW, chipH, shotUI.open ? 'SHOT {' : 'SHOT }', { size: tiny, active: shotUI.open, onClick: () => { shotUI.open = !shotUI.open; } });
+    if (!shotUI.open) return;
+    // two separate columns, each s wide; every label sits in its own row, outside the pad and the ball
+    const lh = 9 * tiny;
+    const gap = pad, rbh = Math.round(btn * 0.6);
+    const rows = pad * 0.6 + lh * 3 + 12 * tiny + pad * 0.4 + rbh + pad * 0.6;   // everything but the pad itself
+    const room = cy - pad * 0.5 - (minTop || 0) - rows;   // never grow up into the HUD
+    const s = Math.round(Math.max(36, Math.min(Math.max(btn * 1.6, R.measure('FADE HIGH', tiny) + 12 * tiny), room)));
+    const pw = s * 2 + gap + pad * 2;
+    const ph = Math.round(pad * 0.6 + lh * 2 + s + lh + 12 * tiny + pad * 0.4 + rbh + pad * 0.6);
+    const px = x, py = Math.round(cy - pad * 0.5 - ph);
+    R.panel(px, py, pw, ph, { unit: 1, fill: '#0c1028' });
+    uiButtons.push({ id: 'shotPanel', x: px, y: py, w: pw, h: ph, opts: {} });   // swallow taps on the panel body
+    const colA = Math.round(px + pad), colB = colA + s + gap;
+    const rHead = py + pad * 0.6, rTop = rHead + lh, ay = Math.round(rTop + lh), rBot = ay + s + 2, rRead = rBot + lh;
+    ctx.fillStyle = '#2c3658'; ctx.fillRect(colB - Math.round(gap / 2), rHead, 1, rRead + 12 * tiny - rHead);   // divider
+    // --- SHAPE column
+    T('SHAPE', colA + s / 2, rHead, tiny, COL.dim, 'center');
+    T('HIGH', colA + s / 2, rTop, tiny, '#6a7498', 'center');
+    T('LOW', colA + s / 2, rBot, tiny, '#6a7498', 'center');
+    ctx.fillStyle = '#1c2442'; ctx.fillRect(colA, ay, s, s);
+    ctx.fillStyle = '#2c3658'; ctx.fillRect(colA, ay + Math.floor(s / 2), s, 1); ctx.fillRect(colA + Math.floor(s / 2), ay, 1, s);
+    ctx.fillStyle = '#3a4670'; ctx.fillRect(colA, ay, s, 1); ctx.fillRect(colA, ay + s - 1, s, 1); ctx.fillRect(colA, ay, 1, s); ctx.fillRect(colA + s - 1, ay, 1, s);
+    T('D', colA + 2 * tiny, ay + 2 * tiny, tiny, '#6a7498'); T('F', colA + s - 7 * tiny, ay + 2 * tiny, tiny, '#6a7498');
+    const dotR = Math.max(2, Math.round(s / 18));
+    const dx = colA + s / 2 + setup.shapeH * (s / 2 - dotR - 2), dy = ay + s / 2 - setup.shapeV * (s / 2 - dotR - 2);
+    R.disc(dx, dy, dotR, COL.gold); R.ring(dx, dy, dotR + 1, '#1a1430');
+    uiButtons.push({ id: 'shapePad', x: colA - 4, y: ay - 4, w: s + 8, h: s + 8, opts: { onDrag: (mx, my) => setShape((mx - colA - s / 2) / (s / 2 - dotR - 2), -(my - ay - s / 2) / (s / 2 - dotR - 2)) } });
+    { const word = shapeWords(), ww = 9 * tiny + R.measure(word, tiny), wx = Math.round(colA + s / 2 - ww / 2);
+      shapeGlyph(wx, rRead, tiny, setup.shapeH || setup.shapeV ? COL.gold : COL.dim);
+      T(word, wx + 9 * tiny, rRead + 3 * tiny, tiny, COL.text); }
+    // --- SPIN column
+    const bx = colB + s / 2, by = ay + s / 2, r = s / 2 - 1, m = spinControl();
+    T('SPIN', bx, rHead, tiny, COL.dim, 'center');
+    T('TOP', bx, rTop, tiny, '#6a7498', 'center');
+    T('BACK', bx, rBot, tiny, '#6a7498', 'center');
+    R.disc(bx, by, r, '#5a6078'); R.disc(bx, by, r - 1, '#e8e8ec'); R.disc(bx - r * 0.3, by - r * 0.3, r * 0.45, '#ffffff');   // 3 tones, light top-left
+    ctx.fillStyle = '#b8bccc'; ctx.fillRect(Math.round(bx), Math.round(by - r + 2), 1, Math.round(r * 2 - 4));
+    if (m < 0.999) R.ring(bx, by, Math.max(2, r * m), '#9aa3c0', 2);   // Spin Control limit (club set)
+    const sdx = shotUI.spinX || 0, sdy = -setup.spin * r;
+    R.disc(bx + sdx, by + sdy, dotR, setup.spin === 0 ? '#6a7090' : setup.spin > 0 ? '#2fa858' : '#d8343e'); R.ring(bx + sdx, by + sdy, dotR + 1, '#1a1430');
+    uiButtons.push({ id: 'spinBall', x: bx - r - 4, y: by - r - 4, w: r * 2 + 8, h: r * 2 + 8, opts: { onDrag: (mx, my) => {
+      // dot goes anywhere on the face (clamped to the Spin Control ring); up/down sets the spin
+      let ox = mx - bx, oy = my - by; const d = Math.hypot(ox, oy), lim = r * m;
+      if (d > lim) { ox *= lim / d; oy *= lim / d; }
+      shotUI.spinX = ox; setSpin(-oy / r); if (setup.spin === 0) shotUI.spinX = Math.abs(ox) < r * 0.1 ? 0 : ox;
+    } } });
+    { const word = spinWords(), ww = 9 * tiny + R.measure(word, tiny), wx = Math.round(bx - ww / 2);
+      spinGlyph(wx, rRead + 2 * tiny, tiny);
+      T(word, wx + 9 * tiny, rRead + 3 * tiny, tiny, COL.text); }
+    // --- reset
+    button('shotReset', px + pad, py + ph - pad * 0.6 - rbh, pw - pad * 2, rbh, 'RESET', { size: tiny, onClick: () => { shotUI.spinX = 0; resetShot(); } });
   }
 
   // ================================================================ DRAW: PLAY
@@ -1096,22 +1238,22 @@ const Game = (() => {
     const inRange = round.mode === 'range';
 
     // --- pause button
-    button('pause', left, top, btn * 0.85, btn * 0.85, '=', { size: fs + 1, onClick: () => { paused = true; } });
+    button('pause', left, top, btn * 0.85, btn * 0.85, '=', { size: L.ty.head, onClick: () => { paused = true; } });
 
     // --- hole info panel
     const ix = left + btn * 0.85 + pad * 0.6;
     const dPin = distTo(ball, hole.pin);
     const lineH = 10 * fs;
-    const mmW0 = L.portrait ? W * 0.2 : Math.min(W * 0.12, 150), windL = right - mmW0 - btn * 0.62 * 2 - pad * 1.2;
+    const mmW0 = L.portrait ? W * 0.2 : Math.min(W * 0.12, 150), windL = right - mmW0 - Math.max(btn * 0.62 * 2, R.measure('00 MPH', L.ty.tiny) + fs * 6) - pad * 1.2;
     const pw = Math.min(W * 0.48, 128 * fs / 2 * 1.25 + 30, windL - ix - pad * 0.5);   // never under the wind box
     R.panel(ix, top, pw, lineH * 3 + fs * 6, { unit: fs });
     if (inRange) {
-      T('RANGE', ix + fs * 4, top + fs * 4, fs + 1, COL.gold);
+      T('RANGE', ix + fs * 4, top + fs * 4, L.ty.head, COL.gold);
       T('LONGEST ' + (save.stats.longestDrive || 0) + 'Y', ix + fs * 4, top + fs * 4 + lineH * 1.3, fs, COL.dim);
     } else {
       const h = round.holes[round.i];
       const hl = round.mode === 'daily' ? 'DAILY ' + (round.i + 1) : 'HOLE ' + (h.index + 1);
-      T(hl, ix + fs * 4, top + fs * 4, fs + 1, COL.text);
+      T(hl, ix + fs * 4, top + fs * 4, L.ty.head, COL.text);
       T('PAR ' + hole.par, ix + pw - fs * 4, top + fs * 4, fs, COL.dim, 'right');
       const putt = setup.putting;
       const dTxt = putt ? Math.round(dPin * 3) + ' FT' : Math.round(dPin) + ' YDS';
@@ -1126,11 +1268,12 @@ const Game = (() => {
     if (phase === 'aim' || phase === 'swing') {
       const ly = top + lineH * 3 + fs * 6 + pad * 0.5;
       const sp = DATA.SURFACES[setup.lie] || { name: '?' };
-      const pct = Math.round(lieMult(setup.club, setup.lie) * 100);
+      const pct = Math.round(lieMult(setup.club, setup.lie) / clubSet().dist * 100);   // the lie only, not the club set
       const lieTxt = sp.name + ' ' + pct + '%';
       const lw = R.measure(lieTxt, fs) + fs * 8;
       const lc = pct >= 100 ? COL.good : pct >= 85 ? COL.warn : COL.bad;
       R.panel(ix, ly, lw, lineH + fs * 4, { unit: fs, fill: 'rgba(14,18,40,0.72)' });
+      hudBottom = ly + lineH + fs * 4;
       T(lieTxt, ix + fs * 4, ly + fs * 2.5, fs, lc);
       const dz = (hole.heightAt(hole.pin.x, hole.pin.y) - ball.z) * 3;
       if (Math.abs(dz) >= 3 && !inRange) {
@@ -1143,20 +1286,22 @@ const Game = (() => {
     // --- minimap (top right)
     const mmW = L.portrait ? W * 0.2 : Math.min(W * 0.12, 150), mmH = L.portrait ? H * 0.2 : H * 0.42;
     const mmRect = { x: right - mmW, y: top + 4, w: mmW, h: mmH };
+    hudMM = mmRect;
     R.drawMinimap(mmRect, { ball, aim: (phase === 'aim' || phase === 'swing') && !setup.putting && setup.reticle ? setup.reticle : null, aimR: setup.reticle ? setup.reticle.r : 3, shots: shotsLog });
     if (phase === 'aim' && !setup.putting) {
       uiButtons.push({ id: 'minimap', x: mmRect.x - 6, y: mmRect.y - 6, w: mmRect.w + 12, h: mmRect.h + 12, opts: { onClick: openBirds } });
-      T('TAP MAP', mmRect.x + mmRect.w / 2, mmRect.y + mmRect.h + fs * 2, Math.max(2, fs - 1), COL.dim, 'center');
+      T('TAP MAP', mmRect.x + mmRect.w / 2, mmRect.y + mmRect.h + fs * 2, L.ty.tiny, COL.dim, 'center');
     }
 
     // --- wind (left of minimap)
     const wr = btn * 0.62;
-    const wcx = mmRect.x - wr - pad * 1.2, wcy = top + wr + 2;
-    R.panel(wcx - wr, wcy - wr, wr * 2, wr * 2 + fs * 9, { unit: fs, fill: 'rgba(14,18,40,0.72)' });
+    const wTxt = Math.round(hole.wind.speed) + ' MPH', wbw = Math.max(wr * 2, R.measure(wTxt, L.ty.tiny) + fs * 6);   // the label always fits inside
+    const wcx = mmRect.x - wbw / 2 - pad * 1.2, wcy = top + wr + 2;
+    R.panel(wcx - wbw / 2, wcy - wr, wbw, wr * 2 + 7 * L.ty.tiny + fs * 4, { unit: fs, fill: 'rgba(14,18,40,0.72)' });
     const wang = Math.atan2(hole.wind.x, hole.wind.y) - cam.heading;
-    if (hole.wind.speed >= 0.5) R.arrow(wcx, wcy, wr * 1.1, wang, Math.max(2, fs - 1), hole.wind.speed > 12 ? COL.bad : hole.wind.speed > 6 ? COL.warn : COL.blue);
+    if (hole.wind.speed >= 0.5) R.arrow(wcx, wcy, wr * 1.1, wang, L.ty.tiny, hole.wind.speed > 12 ? COL.bad : hole.wind.speed > 6 ? COL.warn : COL.blue);
     else T('-', wcx, wcy - fs * 3, fs, COL.dim, 'center');
-    T(Math.round(hole.wind.speed) + ' MPH', wcx, wcy + wr + fs * 1, Math.max(2, fs - 1), COL.text, 'center');
+    T(wTxt, wcx, wcy + wr + fs, L.ty.tiny, COL.text, 'center');
 
     // --- bottom controls
     if (phase === 'aim') drawControls(left, right, bottom);
@@ -1174,7 +1319,7 @@ const Game = (() => {
     if (phase === 'flight') {
       if (!setup.putting) {
         const dd = Math.round(distTo(ball, shotStart));
-        T(dd + ' YDS', W / 2, top + fs * 2, fs * 2, COL.text, 'center');
+        T(dd + ' YDS', W / 2, top + fs * 2, L.ty.head, COL.text, 'center');
       }
       if (!fast) T('TAP TO SPEED UP', W / 2, bottom - fs * 8, fs, COL.dim, 'center', 0.8);
     }
@@ -1187,7 +1332,7 @@ const Game = (() => {
 
   // ================================================================ BIRD'S-EYE AIM VIEW
   let birds = null;   // { map, drag, downX, downY, moved, nearRet }
-  function openBirds() { if (phase !== 'aim' || setup.putting) return; birds = { map: null, drag: false }; }
+  function openBirds() { if (phase !== 'aim' || setup.putting) return; birds = { map: null, drag: false, full: false }; }   // always reopens zoomed
   function closeBirds() { birds = null; Sound.play('click'); }
   function birdsDown(x, y) {
     const b = birds; if (!b) return;
@@ -1230,7 +1375,15 @@ const Game = (() => {
     updatePrediction();
   }
   // walk the aim line and report hazards it crosses
+  // (same answer until the ball, aim or reach change: cached so the aim view doesn't re-walk it every frame)
+  let hazMemo = { key: '', hole: null, out: null };
   function aimLineHazards(maxD) {
+    const key = ball.x + ',' + ball.y + ',' + setup.aim + ',' + maxD;
+    if (hazMemo.key === key && hazMemo.hole === hole) return hazMemo.out;
+    hazMemo = { key, hole, out: aimLineHazardsWalk(maxD) };
+    return hazMemo.out;
+  }
+  function aimLineHazardsWalk(maxD) {
     const out = [];
     let cur = null;
     const sx = Math.sin(setup.aim), sy = Math.cos(setup.aim);
@@ -1253,9 +1406,13 @@ const Game = (() => {
     const footH = fs * 26;
     const rect = { x: left, y: top + headH + pad, w: right - left, h: bottom - footH - (top + headH + pad) };
     const ret = setup.reticle;
-    const m = R.drawMinimap(rect, { ball, aim: ret, aimR: ret ? ret.r : 4, shots: shotsLog, rotate: rect.w > rect.h * 1.15 });
+    // zoomed on the landing ring (held still while the target is being dragged, so the map doesn't slide under the finger)
+    if (ret && !(birds.drag && birds.vc)) birds.vc = { cx: ret.x, cy: ret.y };
+    const view = !birds.full && birds.vc ? { cx: birds.vc.cx, cy: birds.vc.cy, span: DATA.AIMVIEW.spanYds } : null;
+    const m = R.drawMinimap(rect, { ball, aim: ret, aimR: ret ? ret.r : 4, shots: shotsLog, rotate: rect.w > rect.h * 1.15, view });
     birds.map = m;
     if (!m) return;
+    ctx.save(); ctx.beginPath(); ctx.rect(rect.x, rect.y, rect.w, rect.h); ctx.clip();   // markers stay inside the map
     const P = (x, y) => m.map(x, y);
     // predicted flight (ground track)
     if (setup.pred && setup.pred.path) {
@@ -1263,11 +1420,20 @@ const Game = (() => {
       for (const q of setup.pred.path) { const a = P(q.x, q.y); ctx.fillRect(Math.round(a[0]) - 1, Math.round(a[1]) - 1, 2, 2); }
     }
     const pin = hole.pin, bp = P(ball.x, ball.y), pp = P(pin.x, pin.y);
+    const placed = [];
+    const inMap = (x, y) => x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h;
     const lab = (txt, x, y, col, align) => {
+      if (!inMap(x - (align === 'left' ? fs * 5 : 0), y)) return;   // its marker is off the (zoomed) map: the footer lists it
       const w2 = R.measure(txt, fs) + fs * 4;
       let xx = align === 'right' ? x - w2 : align === 'left' ? x : x - w2 / 2;
       if (xx + w2 > W - 4) xx = Math.min(align === 'left' ? x - w2 - fs * 10 : W - 4 - w2, W - 4 - w2);
       xx = Math.max(4, xx); y = clamp(y, rect.y + fs * 2, rect.y + rect.h - fs * 9);
+      for (let k = 0; k < 6; k++) {   // nudge down past any label already placed (no overlaps)
+        const hit = placed.find(q => xx < q.x + q.w && xx + w2 > q.x && y - fs * 1.5 < q.y + q.h && y + fs * 8.5 > q.y);
+        if (!hit) break;
+        y = hit.y + hit.h + fs * 1.5 + 1;
+      }
+      placed.push({ x: xx, y: y - fs * 1.5, w: w2, h: fs * 10 });
       ctx.fillStyle = 'rgba(8,10,26,0.82)'; ctx.fillRect(Math.round(xx), Math.round(y - fs * 1.5), Math.round(w2), Math.round(fs * 10));
       T(txt, xx + w2 / 2, y, fs, col, 'center');
     };
@@ -1304,16 +1470,20 @@ const Game = (() => {
     ctx.fillStyle = '#fff'; ctx.fillRect(Math.round(pp[0]), Math.round(pp[1]) - 14, 2, 14);
     ctx.fillStyle = R.theme.flag; ctx.fillRect(Math.round(pp[0]) + 2, Math.round(pp[1]) - 14, 9, 6);
     lab('PIN ' + Math.round(distTo(ball, pin)) + 'Y', pp[0] + fs * 4, pp[1] - fs * 9, COL.text, 'left');
+    ctx.restore();
+    drawShotPanel(left, rect.y + rect.h - fs, rect.y + fs);
+    { const fw = Math.max(btn * 1.9, R.measure('FULL HOLE', fs) + fs * 8);
+      button('birdsFull', right - fw, top, fw, headH, birds.full ? 'ZOOM' : 'FULL HOLE', { size: fs, active: birds.full, onClick: () => { birds.full = !birds.full; } }); }
     // header
     button('birdsBack', left, top, btn * 1.9, headH, 'BACK', { size: fs, onClick: closeBirds });
-    T('AIM VIEW', left + btn * 1.9 + pad, top + fs * 2, fs + 1, COL.gold);
-    T('DRAG THE TARGET', left + btn * 1.9 + pad, top + fs * 2 + 11 * fs, Math.max(2, fs - 1), COL.dim);
+    T('AIM VIEW', left + btn * 1.9 + pad, top + fs * 2, L.ty.head, COL.gold);
+    T('DRAG THE TARGET', left + btn * 1.9 + pad, top + fs * 2 + 11 * fs, L.ty.tiny, COL.dim);
     // footer summary
     const c = CLUBS[setup.club];
     const fy = bottom - footH + fs * 4;
     T(c.name + '   CARRY ' + Math.round(carry) + 'Y   PIN ' + Math.round(distTo(ball, pin)) + 'Y', W / 2, fy, fs, COL.text, 'center');
     const hzTxt = hz.length ? hz.map(h => h.kind === 'OOB' ? 'OB ' + h.from + 'Y' : h.kind + ' ' + h.from + '-' + h.to + 'Y').join('   ') : 'NO HAZARDS ON THIS LINE';
-    T(hzTxt, W / 2, fy + 11 * fs, Math.max(2, fs - (R.measure(hzTxt, fs) > W - 20 ? 1 : 0)), hz.length ? COL.warn : COL.good, 'center');
+    T(hzTxt, W / 2, fy + 11 * fs, (R.measure(hzTxt, fs) > W - 20 ? L.ty.tiny : fs), hz.length ? COL.warn : COL.good, 'center');
   }
 
   function drawControls(left, right, bottom) {
@@ -1321,8 +1491,8 @@ const Game = (() => {
     const c = CLUBS[setup.club];
     // aim buttons: side by side in the bottom-right corner (right thumb)
     const aw = btn * 1.1, ag = Math.max(4, pad * 0.4), aimX = right - aw * 2 - ag;
-    button('aimL', aimX, bottom - btn * 1.15, aw, btn * 1.15, '{', { size: fs + 1, onHold: true, holdDir: -1, sub: 'AIM' });
-    button('aimR', aimX + aw + ag, bottom - btn * 1.15, aw, btn * 1.15, '}', { size: fs + 1, onHold: true, holdDir: 1, sub: 'AIM' });
+    button('aimL', aimX, bottom - btn * 1.15, aw, btn * 1.15, '{', { size: L.ty.head, onHold: true, holdDir: -1, sub: 'AIM' });
+    button('aimR', aimX + aw + ag, bottom - btn * 1.15, aw, btn * 1.15, '}', { size: L.ty.head, onHold: true, holdDir: 1, sub: 'AIM' });
     // club selector: centred if it fits, otherwise pushed left of the aim buttons
     const avail = aimX - pad - left;
     const cw = Math.min(avail, Math.max(210, 84 * fs));
@@ -1333,7 +1503,7 @@ const Game = (() => {
     button('clubNext', cx + cw - ab, cy, ab, btn * 1.15, '>', { size: fs, onClick: () => changeClub(1) });
     R.panel(cx + ab + fs, cy, cw - ab * 2 - fs * 2, btn * 1.15, { unit: fs, fill: 'rgba(10,14,34,0.85)' });
     const inner = cw - ab * 2 - fs * 6;
-    T(c.name, ccx, cy + btn * 0.22, R.measure(c.name, fs + 1) <= inner - fs * 2 ? fs + 1 : fs, COL.text, 'center');
+    T(c.name, ccx, cy + btn * 0.22, R.measure(c.name, L.ty.head) <= inner - fs * 2 ? L.ty.head : fs, COL.text, 'center');
     let sub;
     if (setup.putting) sub = Math.round(distTo(ball, hole.pin) * 3) + ' FT PUTT';
     else {
@@ -1341,20 +1511,12 @@ const Game = (() => {
       sub = carry + 'Y CARRY';
     }
     T(sub, ccx, cy + btn * 0.22 + 11 * fs, fs, COL.gold, 'center');
-    // shaping
-    if (!setup.putting && round.mode !== 'range' || (!setup.putting && round.mode === 'range')) {
-      const sh = DATA.SHAPING;
-      const bw2 = Math.min((W - pad * 2) / 4 - pad * 0.5, 40 * fs), bh2 = btn * 0.72;
-      const total = bw2 * 4 + pad * 1.5;
-      let x = W / 2 - total / 2;
-      const y = cy - bh2 - pad * 0.7;
-      const items = [['draw', 'H', -1], ['fade', 'H', 1], ['high', 'V', 1], ['low', 'V', -1]];
-      items.forEach(([key, ax, v], i) => {
-        const on = setup['shape' + ax] === v;
-        button('shape' + key, x, y, bw2, bh2, sh[key].label, { size: Math.max(2, fs - (bw2 < 34 * fs ? 1 : 0)), active: on, onClick: () => toggleShape(ax, v), sub: on ? sh[key].note : null });
-        x += bw2 + pad * 0.5 + (i === 1 ? pad * 0.5 : 0);
-      });
+    if (!setup.putting) {   // current shape + spin: a small badge on the club name panel's corner
+      const iu = fs, bw3 = 17 * iu, bh3 = 13 * iu, bx3 = cx + cw - ab - fs - bw3, by3 = cy - bh3 + fs * 2;
+      R.panel(bx3, by3, bw3, bh3, { unit: 1, fill: '#0a0e22', border: setup.shapeH || setup.shapeV || setup.spin ? COL.gold : 'rgba(255,255,255,0.3)' });
+      shotIcon(bx3 + iu, by3 + iu, iu);
     }
+    drawShotPanel(left, cy - pad * 0.6, hudBottom + pad * 0.5);
   }
 
   function drawSwingMeter(right, top, bottom) {
@@ -1396,6 +1558,7 @@ const Game = (() => {
     }
   }
 
+  let hudMM = null, hudBottom = 0;   // minimap rect from the last HUD draw (the hint box goes under it in portrait)
   function drawHint() {
     const { W, H, fs } = L;
     hintAnim += 1 / 60;
@@ -1414,12 +1577,13 @@ const Game = (() => {
       R.disc(cx, y, 6 * L.fs / 2 + 2, 'rgba(255,255,255,' + (0.4 * a) + ')');
       for (let k = 0; k < 2; k++) R.ring(cx, y, 9 * L.fs / 2 + k, '#ffffff');
     }
-    const ty = cy - 30 * fs;
+    // the text box sits up in the sky, clear of the golfer: top-centre in landscape, under the minimap in portrait
+    const ty = (L.portrait && hudMM ? Math.max(H * 0.2, hudMM.y + hudMM.h + fs * 14) : L.pad + L.safe.top + fs * 2) + fs * 4;
     const w = Math.min(W - 20, R.measure('PULL DOWN TO BACK SWING', fs) + 20 * fs);
-    R.panel(cx - w / 2, ty - fs * 4, w, 30 * fs, { unit: fs, fill: 'rgba(14,18,40,0.85)' });
+    R.panel(cx - w / 2, ty - fs * 4, w, 31 * fs + L.ty.tiny * 2, { unit: fs, fill: 'rgba(14,18,40,0.85)' });
     T('PULL DOWN TO BACK SWING', cx, ty, fs, COL.gold, 'center');
     T('FLICK UP TO SWING', cx, ty + 10 * fs, fs, COL.text, 'center');
-    T('KEYS: HOLD SPACE, RELEASE', cx, ty + 19 * fs, Math.max(2, fs - 1), COL.dim, 'center');
+    T('KEYS: HOLD SPACE, RELEASE', cx, ty + 19 * fs, L.ty.tiny, COL.dim, 'center');
   }
 
   function drawShotCard(bottom) {
@@ -1463,7 +1627,7 @@ const Game = (() => {
       const rows = [['HOLE', i => String(round.holes[i].index + 1)], ['PAR', i => String(round.holes[i].par)], ['SCORE', i => round.scores[i] !== undefined ? String(round.scores[i]) : '-']];
       if (round.mode === 'daily') rows[0][1] = i => String(i + 1);
       rows.forEach(([lab, fn], r) => {
-        T(lab, x, yy, Math.max(2, fs - 1), COL.dim);
+        T(lab, x, yy, L.ty.tiny, COL.dim);
         for (let k = 0; k < per; k++) {
           const i = blk * per + k; if (i >= n) break;
           const cx = x + cw * 1.6 + cw * k + cw / 2;
@@ -1487,12 +1651,12 @@ const Game = (() => {
     const h = Math.ceil(n / 9) * 42 * fs + 50 * fs + btn;
     const y = H / 2 - h / 2;
     R.panel(x, y, w, h, { unit: fs, fill: 'rgba(12,16,38,0.94)' });
-    T('SCORECARD', W / 2, y + fs * 5, fs + 1, COL.gold, 'center');
+    T('SCORECARD', W / 2, y + fs * 5, L.ty.head, COL.gold, 'center');
     const yy = scoreTable(x + fs * 6, y + fs * 20, w - fs * 12);
     const tot = round.scores.reduce((a, b) => a + b, 0), par = round.holes.slice(0, round.scores.length).reduce((a, h2) => a + h2.par, 0);
     const d = tot - par;
     T('TOTAL ' + tot + '  (' + (d === 0 ? 'E' : d > 0 ? '+' + d : d) + ')', W / 2, yy, fs, COL.text, 'center');
-    button('nextHole', W / 2 - w * 0.35, y + h - btn - fs * 5, w * 0.7, btn, 'NEXT HOLE', { size: fs + 1, active: true, onClick: nextHoleOrEnd });
+    button('nextHole', W / 2 - w * 0.35, y + h - btn - fs * 5, w * 0.7, btn, 'NEXT HOLE', { size: L.ty.head, active: true, onClick: nextHoleOrEnd });
   }
 
   function drawRoundEnd() {
@@ -1505,17 +1669,17 @@ const Game = (() => {
     const h = Math.min(H - 8, fixed + nAw * 9 * fs);
     const y = Math.round(H / 2 - h / 2);
     R.panel(x, y, w, h, { unit: fs, fill: 'rgba(12,16,38,0.95)' });
-    T(round.mode === 'daily' ? 'DAILY COMPLETE' : 'ROUND COMPLETE', W / 2, y + fs * 5, fs + 1, COL.gold, 'center');
+    T(round.mode === 'daily' ? 'DAILY COMPLETE' : 'ROUND COMPLETE', W / 2, y + fs * 5, L.ty.head, COL.gold, 'center');
     const d = round.toPar;
-    T(String(round.total), W / 2 - fs * 6, y + fs * 18, fs * 3, COL.text, 'right');
-    T(d === 0 ? 'EVEN' : d > 0 ? '+' + d : String(d), W / 2 + fs * 4, y + fs * 22, fs * 2, d < 0 ? COL.bad : d === 0 ? COL.text : COL.blue, 'left');
+    T(String(round.total), W / 2 - fs * 6, y + fs * 18, L.ty.big, COL.text, 'right');
+    T(d === 0 ? 'EVEN' : d > 0 ? '+' + d : String(d), W / 2 + fs * 4, y + fs * 22, L.ty.head, d < 0 ? COL.bad : d === 0 ? COL.text : COL.blue, 'left');
     let yy = scoreTable(x + fs * 6, y + fs * 46, w - fs * 12);
     R.coin(W / 2 - R.measure('+' + round.coins + ' COINS', fs) / 2 - fs * 9, yy, fs);
     T('+' + round.coins + ' COINS', W / 2, yy, fs, COL.gold, 'center'); yy += 12 * fs;
-    T('+' + (round.xp || 0) + ' XP   ' + xpLine(), W / 2, yy, Math.max(2, fs - 1), COL.blue, 'center'); yy += 11 * fs;
+    T('+' + (round.xp || 0) + ' XP   ' + xpLine(), W / 2, yy, L.ty.tiny, COL.blue, 'center'); yy += 11 * fs;
     if (round.mode === 'daily') { T(round.dailyBest ? 'NEW DAILY BEST!' : 'DAILY BEST ' + fmtPar(save.daily[round.dateKey]), W / 2, yy, fs, COL.good, 'center'); yy += 12 * fs; }
     for (const u of round.unlocks) { T('UNLOCKED: ' + u, W / 2, yy, fs, COL.good, 'center'); yy += 11 * fs; }
-    for (const a of round.awards.slice(0, nAw)) { T('* ' + a, W / 2, yy, Math.max(2, fs - 1), COL.warn, 'center'); yy += 9 * fs; }
+    for (const a of round.awards.slice(0, nAw)) { T('* ' + a, W / 2, yy, L.ty.tiny, COL.warn, 'center'); yy += 9 * fs; }
     const by = y + h - btn - fs * 5, bw = (w - fs * 18) / 2;
     if (round.mode !== 'daily') button('again', x + fs * 6, by, bw, btn, 'PLAY AGAIN', { active: true, onClick: () => startRound(round.mode) });
     button('menu', round.mode !== 'daily' ? x + w - fs * 6 - bw : W / 2 - bw / 2, by, bw, btn, 'MENU', { onClick: () => { doFade(() => { screen = 'menu'; round = null; }); } });
@@ -1528,7 +1692,7 @@ const Game = (() => {
     const w = Math.min(W - 40, 220 * fs / 2 + 40), x = W / 2 - w / 2;
     const h = btn * 4 + fs * 40, y = H / 2 - h / 2;
     R.panel(x, y, w, h, { unit: fs, fill: 'rgba(12,16,38,0.95)' });
-    T('PAUSED', W / 2, y + fs * 5, fs + 1, COL.gold, 'center');
+    T('PAUSED', W / 2, y + fs * 5, L.ty.head, COL.gold, 'center');
     let by = y + fs * 20;
     button('resume', x + fs * 6, by, w - fs * 12, btn, 'RESUME', { active: true, onClick: () => { paused = false; } }); by += btn + fs * 4;
     button('sound', x + fs * 6, by, w - fs * 12, btn, 'SOUND: ' + (save.settings.sound ? 'ON' : 'OFF'), { onClick: toggleSound }); by += btn + fs * 4;
@@ -1555,10 +1719,11 @@ const Game = (() => {
     const heading = Math.atan2(c.cx(y + 90) - x, 90) + Math.sin(menuT * 0.3) * 0.15;
     R.drawWorld({ cam: { x, y, h: 9, heading, hor: 0.4 }, time, dt: 1 / 60, ball: null, particles: [], cup: false });
   }
-  function drawTitle(y, cx, maxW) {
+  function drawTitle(y, cx, maxW, maxH) {
     const { W, fs } = L;
     cx = cx === undefined ? W / 2 : cx;
-    const big = clamp(Math.floor(Math.min((maxW || W) / 40, L.H / 45, 9)), 3, 9);
+    // the logo is artwork: up to 2x the big size, but never more than the room it has (18 rows of glyph per scale step)
+    const big = clamp(Math.floor(Math.min((maxW || W) / 40, L.H / 45, (maxH || L.H) / 18)), L.ty.head, L.ty.big * 2);
     if (y === null) y = L.H / 2 - 9 * big;
     const bob = Math.sin(time * 2) * fs;
     R.text('POCKET', cx, y + bob, { size: big, color: '#ffffff', align: 'center', shadowColor: 'rgba(20,20,60,0.9)' });
@@ -1580,7 +1745,7 @@ const Game = (() => {
     const top = pad + safe.top;
     R.ctx.fillStyle = 'rgba(8,10,30,0.25)'; R.ctx.fillRect(0, 0, W, H);
     coinBadge(W - pad - safe.right, top);
-    button('snd', pad + safe.left, top, Math.max(btn * 1.6, R.measure('SND OFF', Math.max(2, fs - 1)) + fs * 6), btn * 0.75, 'SND ' + (save.settings.sound ? 'ON' : 'OFF'), { size: Math.max(2, fs - 1), onClick: toggleSound });
+    button('snd', pad + safe.left, top, Math.max(btn * 1.6, R.measure('SND OFF', L.ty.tiny) + fs * 6), btn * 0.75, 'SND ' + (save.settings.sound ? 'ON' : 'OFF'), { size: L.ty.tiny, onClick: toggleSound });
     const twoCol = W > H * 1.25 && H < 720;
     let y, cw, x;
     if (twoCol) {
@@ -1589,7 +1754,8 @@ const Game = (() => {
       drawTitle(null, W * 0.26, W * 0.42);
       y = top + btn * 0.9 + pad;
     } else {
-      y = drawTitle(top + btn * 0.9) + pad;
+      const content = btn * 6.3 + pad * 5 + fs * 20;   // selector, modes, PLAY, daily/range, shop row, stats
+      y = drawTitle(top + btn * 0.9, undefined, undefined, H - safe.bottom - top - btn * 0.9 - content) + pad;
       cw = Math.min(W - pad * 2, 330 * fs / 2 + 30);
       x = W / 2 - cw / 2;
     }
@@ -1600,31 +1766,31 @@ const Game = (() => {
     button('thPrev', x, y, btn, btn, '{', { onClick: () => sel(-1) });
     button('thNext', x + cw - btn, y, btn, btn, '}', { onClick: () => sel(1) });
     R.panel(x + btn + fs * 2, y, cw - btn * 2 - fs * 4, btn, { unit: fs });
-    T(th.name, CX, y + btn / 2 - (unlocked ? 3.5 : 8) * fs, R.measure(th.name, fs + 1) < cw - btn * 2 - fs * 8 ? fs + 1 : fs, unlocked ? COL.text : COL.dim, 'center');
-    if (!unlocked) T('@ PLAY ' + th.unlockRounds + ' ROUNDS', CX, y + btn / 2 + 1.5 * fs, Math.max(2, fs - 1), COL.warn, 'center');
+    T(th.name, CX, y + btn / 2 - (unlocked ? 3.5 : 8) * fs, R.measure(th.name, L.ty.head) < cw - btn * 2 - fs * 8 ? L.ty.head : fs, unlocked ? COL.text : COL.dim, 'center');
+    if (!unlocked) T('@ PLAY ' + th.unlockRounds + ' ROUNDS', CX, y + btn / 2 + 1.5 * fs, L.ty.tiny, COL.warn, 'center');
     y += btn + pad * 0.8;
     // mode chips
     const modes = ['quick', 'front', 'full'];
     const mw = (cw - pad) / 3;
-    modes.forEach((m, i) => button('mode' + m, x + i * (mw + pad / 2), y, mw, btn * 0.8, DATA.MODES[m].label, { size: Math.max(2, fs - (mw < 60 * fs ? 1 : 0)), active: save.mode === m, onClick: () => { save.mode = m; persist(); } }));
+    modes.forEach((m, i) => button('mode' + m, x + i * (mw + pad / 2), y, mw, btn * 0.8, DATA.MODES[m].label, { size: (mw < 60 * fs ? L.ty.tiny : fs), active: save.mode === m, onClick: () => { save.mode = m; persist(); } }));
     y += btn * 0.8 + pad * 0.8;
     // PLAY
-    if (unlocked) button('play', x, y, cw, btn * 1.4, 'PLAY', { size: fs * 2, active: true, onClick: () => startRound(save.mode) });
-    else button('unlock', x, y, cw, btn * 1.4, String(th.price), { size: fs * 2, icon: 'coin', disabled: wallet.coins < th.price, sub: 'UNLOCK NOW', onClick: () => buyTheme(th) });
+    if (unlocked) button('play', x, y, cw, btn * 1.4, 'PLAY', { size: L.ty.big, active: true, onClick: () => startRound(save.mode) });
+    else button('unlock', x, y, cw, btn * 1.4, String(th.price), { size: L.ty.big, icon: 'coin', disabled: wallet.coins < th.price, sub: 'UNLOCK NOW', onClick: () => buyTheme(th) });
     y += btn * 1.4 + pad * 0.8;
     const hw = (cw - pad / 2) / 2;
     const today = save.daily[dateKey()];
     button('daily', x, y, hw, btn * 1.1, 'DAILY', { sub: today === undefined ? 'NEW TODAY' : 'BEST ' + fmtPar(today), onClick: () => startRound('daily') });
     button('range', x + hw + pad / 2, y, hw, btn * 1.1, 'RANGE', { sub: 'PRACTICE', onClick: () => startRound('range') });
     y += btn * 1.1 + pad * 0.6;
-    const tw = (cw - pad) / 3, small = Math.max(2, fs - (tw < 64 * fs ? 1 : 0));
+    const tw = (cw - pad) / 3, small = (tw < 64 * fs ? L.ty.tiny : fs);
     button('shop', x, y, tw, btn, 'SHOP', { size: small, onClick: () => { screen = 'shop'; shopPage = 0; } });
     const got = Object.keys(save.achievements).length;
     button('awards', x + tw + pad / 2, y, tw, btn, 'AWARDS', { size: small, sub: got + '/' + DATA.ACHIEVEMENTS.length, onClick: () => { screen = 'awards'; awardsPage = 0; } });
     button('gallery', x + (tw + pad / 2) * 2, y, tw, btn, 'SWING', { size: small, sub: 'LV ' + level(), onClick: openGallery });
     y += btn + pad;
-    if (y < H - fs * 20) { T(rank().name + '   ' + xpLine(), CX, Math.min(H - pad - safe.bottom - fs * 17, y), Math.max(2, fs - 1), COL.gold, 'center'); y += fs * 10; }
-    if (y < H - fs * 10) T('ROUNDS ' + save.stats.rounds + '   BEST ' + fmtPar(save.stats.bestToPar) + '   LONG ' + save.stats.longestDrive + 'Y', CX, Math.min(H - pad - safe.bottom - fs * 7, y), Math.max(2, fs - 1), COL.dim, 'center');
+    if (y < H - fs * 20) { T(rank().name + '   ' + xpLine(), CX, Math.min(H - pad - safe.bottom - fs * 17, y), L.ty.tiny, COL.gold, 'center'); y += fs * 10; }
+    if (y < H - fs * 10) T('ROUNDS ' + save.stats.rounds + '   BEST ' + fmtPar(save.stats.bestToPar) + '   LONG ' + save.stats.longestDrive + 'Y', CX, Math.min(H - pad - safe.bottom - fs * 7, y), L.ty.tiny, COL.dim, 'center');
   }
   function buyTheme(th) {
     if (wallet.coins < th.price || themeUnlocked(th.id)) return;
@@ -1655,14 +1821,14 @@ const Game = (() => {
     const top = pad + safe.top;
     button('back', pad + safe.left, top, btn * 1.4, btn * 0.8, 'BACK', { onClick: () => { screen = 'menu'; } });
     coinBadge(W - pad - safe.right, top);
-    T('PRO SHOP', W / 2, top + fs * 3, fs + 1, COL.gold, 'center');
+    T('PRO SHOP', W / 2, top + fs * 3, L.ty.head, COL.gold, 'center');
     const cw = Math.min(W - pad * 2, 360 * fs / 2 + 40), x = W / 2 - cw / 2;
     let y = top + btn * 0.8 + pad;
     const tab = SHOP_TABS[shopTab];
     button('tabPrev', x, y, btn, btn * 0.9, '{', { onClick: () => { shopTab = (shopTab + SHOP_TABS.length - 1) % SHOP_TABS.length; shopPage = 0; } });
     button('tabNext', x + cw - btn, y, btn, btn * 0.9, '}', { onClick: () => { shopTab = (shopTab + 1) % SHOP_TABS.length; shopPage = 0; } });
     R.panel(x + btn + fs * 2, y, cw - btn * 2 - fs * 4, btn * 0.9, { unit: fs });
-    T(tab.name, W / 2, y + btn * 0.45 - 3.5 * fs, fs + 1, COL.text, 'center');
+    T(tab.name, W / 2, y + btn * 0.45 - 3.5 * fs, L.ty.head, COL.text, 'center');
     y += btn * 0.9 + pad;
 
     // golfer preview on style tabs
@@ -1677,10 +1843,19 @@ const Game = (() => {
     // rows
     let rows = [];
     if (tab.id === 'clubs') {
-      rows = DATA.UPGRADES.map(u => {
+      // club sets first (own / equip like balls), then the level-up upgrades
+      const descW = cw - Math.min(cw * 0.36, 60 * fs) - fs * 13;
+      rows = DATA.CLUB_SETS.map((it, k) => {
+        const own = save.owned.clubs.includes(it.id), eq = save.equip.clubs === it.id;
+        const sc = pct(it.spinControl), fg = k + 1, n = DATA.CLUB_SETS.length, dd = Math.round((it.dist - 1) * 100);
+        const dist = (dd > 0 ? '+' : '') + dd + '% DIST';
+        const desc = ['SPIN CONTROL ' + sc + '%  FORGIVE ' + fg + '/' + n + '  ' + dist, 'SPIN CTRL ' + sc + '%  FORGIVE ' + fg + '/' + n, 'SPIN CTRL ' + sc + '%']
+          .find(t => R.measure(t, L.ty.tiny) <= descW) || 'SPIN ' + sc + '%';
+        return { name: it.name, desc, action: eq ? 'EQUIPPED' : own ? 'EQUIP' : String(it.price), coin: !own, active: eq, disabled: !own && wallet.coins < it.price, onClick: () => { if (own) { save.equip.clubs = it.id; persist(); } else buy(it.price, () => { save.owned.clubs.push(it.id); save.equip.clubs = it.id; }); } };
+      }).concat(DATA.UPGRADES.map(u => {
         const lv = save.upgrades[u.id], maxed = lv >= u.max;
         return { name: u.name + '  LV ' + lv + '/' + u.max, desc: u.desc, action: maxed ? 'MAX' : String(u.prices[lv]), coin: !maxed, disabled: maxed || wallet.coins < u.prices[lv], onClick: () => buy(u.prices[lv], () => { save.upgrades[u.id]++; }) };
-      });
+      }));
     } else if (tab.id === 'courses') {
       rows = DATA.THEMES.map(t => {
         const own = themeUnlocked(t.id);
@@ -1704,9 +1879,9 @@ const Game = (() => {
       let tx = x + fs * 5;
       if (r.swatch) { R.ctx.fillStyle = r.swatch; R.ctx.fillRect(tx, ry + rh / 2 - fs * 3, fs * 6, fs * 6); tx += fs * 9; }
       T(r.name, tx, ry + rh / 2 - 8.5 * fs, fs, COL.text);
-      T(r.desc, tx, ry + rh / 2 + 1.5 * fs, Math.max(2, fs - 1), COL.dim);
+      T(r.desc, tx, ry + rh / 2 + 1.5 * fs, L.ty.tiny, COL.dim);
       const aw = Math.min(cw * 0.36, 60 * fs);
-      button('row' + shopTab + ':' + (shopPage * per + i), x + cw - aw - fs * 3, ry + fs * 3, aw, rh - fs * 6, r.action, { size: Math.max(2, fs - (r.action.length > 6 ? 1 : 0)), icon: r.coin ? 'coin' : null, active: r.active, disabled: r.disabled && !r.active, onClick: r.active ? null : r.onClick });
+      button('row' + shopTab + ':' + (shopPage * per + i), x + cw - aw - fs * 3, ry + fs * 3, aw, rh - fs * 6, r.action, { size: (r.action.length > 6 ? L.ty.tiny : fs), icon: r.coin ? 'coin' : null, active: r.active, disabled: r.disabled && !r.active, onClick: r.active ? null : r.onClick });
     });
     if (pages > 1) pager(shopPage, pages, p => { shopPage = p; });
   }
@@ -1724,7 +1899,7 @@ const Game = (() => {
     R.ctx.fillStyle = 'rgba(8,10,30,0.72)'; R.ctx.fillRect(0, 0, W, H);
     const top = pad + safe.top;
     button('back', pad + safe.left, top, btn * 1.4, btn * 0.8, 'BACK', { onClick: () => { screen = 'menu'; } });
-    T('AWARDS', W / 2, top + fs * 3, fs + 1, COL.gold, 'center');
+    T('AWARDS', W / 2, top + fs * 3, L.ty.head, COL.gold, 'center');
     const cw = Math.min(W - pad * 2, 360 * fs / 2 + 40), x = W / 2 - cw / 2;
     const y = top + btn * 0.8 + pad;
     const rh = 22 * fs;
@@ -1735,7 +1910,7 @@ const Game = (() => {
       const ry = y + i * (rh + pad * 0.4), got = !!save.achievements[a.id];
       R.panel(x, ry, cw, rh, { unit: fs, fill: got ? 'rgba(40,70,50,0.85)' : 'rgba(16,20,46,0.85)' });
       T((got ? '& ' : '@ ') + a.name, x + fs * 5, ry + fs * 3, fs, got ? COL.good : COL.text);
-      T(a.desc, x + fs * 5, ry + fs * 12, Math.max(2, fs - 1), COL.dim);
+      T(a.desc, x + fs * 5, ry + fs * 12, L.ty.tiny, COL.dim);
       R.coin(x + cw - fs * 5 - R.measure(String(a.coins), fs) - fs * 8, ry + rh / 2 - fs * 3, fs);
       T(String(a.coins), x + cw - fs * 5, ry + rh / 2 - fs * 3.5, fs, COL.gold, 'right');
     });
@@ -1815,7 +1990,7 @@ const Game = (() => {
     galT += dt * (galSlow ? 0.33 : 1);
     const top = pad + safe.top, left = pad + safe.left, right = W - pad - safe.right, bottom = H - pad - safe.bottom;
     button('galBack', left, top, btn * 1.7, btn * 0.8, 'BACK', { size: fs, onClick: () => { screen = 'menu'; } });
-    T('SWING GALLERY', W / 2, top + fs * 3, fs + 1, COL.gold, 'center');
+    T('SWING GALLERY', W / 2, top + fs * 3, L.ty.head, COL.gold, 'center');
     const r = DATA.SWING_RANKS[galTier], mine = rankIdx(), unlocked = galTier <= mine;
     const land = W > H * 1.15;
     const vy = top + btn * 0.8 + pad;
@@ -1830,21 +2005,21 @@ const Game = (() => {
     const ab = btn * 0.9;
     button('galPrev', ix, iy, ab, ab, '<', { onClick: () => { galTier = (galTier + 4) % 5; galT = 0; } });
     button('galNext', ix + iw - ab, iy, ab, ab, '>', { onClick: () => { galTier = (galTier + 1) % 5; galT = 0; } });
-    const nameSize = R.measure(r.name, fs + 1) < iw - ab * 2 - fs * 4 ? fs + 1 : fs;
+    const nameSize = R.measure(r.name, L.ty.head) < iw - ab * 2 - fs * 4 ? L.ty.head : fs;
     T(r.name, ix + iw / 2, iy + ab / 2 - 9 * fs, nameSize, unlocked ? COL.gold : COL.dim, 'center');
-    T('RANK ' + (galTier + 1) + ' OF 5', ix + iw / 2, iy + ab / 2 + 2 * fs, Math.max(2, fs - 1), COL.dim, 'center');
+    T('RANK ' + (galTier + 1) + ' OF 5', ix + iw / 2, iy + ab / 2 + 2 * fs, L.ty.tiny, COL.dim, 'center');
     let y = iy + ab + pad;
-    const line = (txt, col, sz) => { sz = sz || fs; while (sz > 2 && R.measure(txt, sz) > iw) sz--; T(txt, ix + iw / 2, y, sz, col, 'center'); y += 10 * sz + fs * 2; };
-    line(R.tierFrames[galTier] + ' KEY POSES', COL.text, Math.max(2, fs - 1));
+    const line = (txt, col, sz) => { sz = sz || fs; while (sz > L.ty.tiny && R.measure(txt, sz) > iw) sz--; T(txt, ix + iw / 2, y, sz, col, 'center'); y += 10 * sz + fs * 2; };
+    line(R.tierFrames[galTier] + ' KEY POSES', COL.text, L.ty.tiny);
     if (galTier === mine) line('YOUR CURRENT SWING', COL.good);
     else if (unlocked) line('UNLOCKED', COL.good);
-    else { const need = DATA.LEVELS[r.level - 1] - (save.xp || 0); line('LOCKED: REACH LEVEL ' + r.level, COL.warn); line(need + ' XP TO GO', COL.text, Math.max(2, fs - 1)); }
-    line(perkText(r), COL.blue, Math.max(2, fs - 1));
+    else { const need = DATA.LEVELS[r.level - 1] - (save.xp || 0); line('LOCKED: REACH LEVEL ' + r.level, COL.warn); line(need + ' XP TO GO', COL.text, L.ty.tiny); }
+    line(perkText(r), COL.blue, L.ty.tiny);
     // description, wrapped
-    const words = r.desc.split(' '); let cur = '', sz = Math.max(2, fs - 1);
+    const words = r.desc.split(' '); let cur = '', sz = L.ty.tiny;
     for (const w of words) { const t2 = cur ? cur + ' ' + w : w; if (R.measure(t2, sz) > iw - fs * 2) { line(cur, COL.dim, sz); cur = w; } else cur = t2; }
     if (cur) line(cur, COL.dim, sz);
-    line(xpLine(), COL.text, Math.max(2, fs - 1));
+    line(xpLine(), COL.text, L.ty.tiny);
     const by = Math.min(bottom - btn * 0.85, y + fs);
     button('galSlow', ix, by, iw, btn * 0.85, galSlow ? 'NORMAL SPEED' : 'SLOW-MO', { size: fs, active: galSlow, onClick: () => { galSlow = !galSlow; } });
   }
@@ -1856,15 +2031,15 @@ const Game = (() => {
     const x = W / 2 - w / 2, y = H / 2 - h / 2;
     R.panel(x, y, w, h, { unit: fs, fill: 'rgba(14,18,44,0.97)', border: COL.gold });
     const pulse = 1 + Math.max(0, 1 - t * 2) * 0.6;
-    T('SWING UPGRADED', W / 2, y + fs * 4, Math.round((fs + 1) * pulse), COL.gold, 'center');
-    T(r.name, W / 2, y + fs * 16, fs + 1, COL.text, 'center');
+    T('SWING UPGRADED', W / 2, y + fs * 4, Math.round(L.ty.head * pulse), COL.gold, 'center');
+    T(r.name, W / 2, y + fs * 16, L.ty.head, COL.text, 'center');
     const vh = h - fs * 72 - btn;
     const vr = { x: x + fs * 5, y: y + fs * 29, w: w - fs * 10, h: Math.max(60, vh) };
     drawSwingViewer(vr, rankUp.tier, t * 0.35);
-    T('SLOW-MO REPLAY - ON THE RANGE', vr.x + fs * 2, vr.y + fs * 2, Math.max(2, fs - 1), '#ffffff');
+    T('SLOW-MO REPLAY - ON THE RANGE', vr.x + fs * 2, vr.y + fs * 2, L.ty.tiny, '#ffffff');
     let yy = vr.y + vr.h + fs * 4;
-    T(perkText(r), W / 2, yy, Math.max(2, fs - (R.measure(perkText(r), fs) > w - fs * 8 ? 1 : 0)), COL.blue, 'center'); yy += 11 * fs;
-    { const sz = Math.max(2, fs - 1), words = r.desc.split(' '); let cur = '';
+    T(perkText(r), W / 2, yy, (R.measure(perkText(r), fs) > w - fs * 8 ? L.ty.tiny : fs), COL.blue, 'center'); yy += 11 * fs;
+    { const sz = L.ty.tiny, words = r.desc.split(' '); let cur = '';
       for (const wd of words) { const t2 = cur ? cur + ' ' + wd : wd; if (R.measure(t2, sz) > w - fs * 8) { T(cur, W / 2, yy, sz, COL.dim, 'center'); yy += 9 * sz; cur = wd; } else cur = t2; }
       if (cur) T(cur, W / 2, yy, sz, COL.dim, 'center'); }
     button('rankOk', W / 2 - w * 0.3, y + h - btn - fs * 4, w * 0.6, btn, 'CONTINUE', { active: true, onClick: () => { rankUp = null; } });
@@ -1877,9 +2052,9 @@ const Game = (() => {
     if (banner) {
       const b = banner, t = b.t;
       const a = Math.min(1, t * 5, (b.dur - t) * 3);
-      const sz = b.huge ? clamp(Math.floor(W / 90), 3, 8) : clamp(Math.floor(W / 140), 3, 6);
-      const pop = 1 + Math.max(0, 0.3 - t) * 1.2;
-      const size = Math.max(2, Math.round(sz * pop));
+      let sz = b.huge ? L.ty.big + 1 : L.ty.big;   // big-moment size (BIRDIE!, EAGLE!)
+      while (sz > L.ty.head && R.measure(b.big, sz) > W * 0.92) sz--;
+      const size = t < 0.15 ? sz + 1 : sz;   // one-step pop on entry
       const y = H * 0.3;
       const col = b.huge ? ['#ff5a5a', '#ffd23f', '#7dfc9a', '#59c3ff', '#ff9ff3'][Math.floor(time * 8) % 5] : b.color;
       if (a > 0.5) {   // solid band with 1px light edges (no translucency)
@@ -1894,7 +2069,7 @@ const Game = (() => {
       const a = Math.min(1, (1.6 - p.t) * 2);
       const y = p.y - p.t * 40;
       if (p.coin) { R.coin(p.x - R.measure(p.text, fs) / 2 - fs * 9, y, fs); }
-      R.text(p.text, p.x, y, { size: fs + (p.coin ? 0 : 1), color: p.coin ? COL.gold : p.warn ? COL.warn : COL.text, align: 'center', alpha: a });
+      R.text(p.text, p.x, y, { size: (p.coin ? fs : L.ty.head), color: p.coin ? COL.gold : p.warn ? COL.warn : COL.text, align: 'center', alpha: a });
     }
     // confetti
     for (const c of confetti) {
@@ -1908,11 +2083,16 @@ const Game = (() => {
     if (toasts.length) {
       const t = toasts[0];
       const s = Math.min(1, t.t * 4, (3 - t.t) * 4);
-      const w = Math.min(W - 20, Math.max(R.measure(t.sub, Math.max(2, fs - 1)), R.measure('ACHIEVEMENT: ' + t.title, fs)) + fs * 14);
-      const h = fs * 24, y = -h + (h + L.pad + L.safe.top) * s;
+      const head = t.head || 'ACHIEVEMENT: ' + t.title, sub = t.sub + (t.coins ? '  +' + t.coins : '');
+      const w = Math.min(W - 20, Math.max(R.measure(sub, L.ty.tiny), R.measure(head, fs)) + fs * 14);
+      // slides up from the bottom, above the controls: the top of the screen belongs to the HUD
+      const h = fs * 14 + L.ty.tiny * 9;
+      const atTop = screen !== 'play' || (!L.portrait && (phase === 'end' || phase === 'card'));   // modals own the middle; portrait has room below them
+      const rest = atTop ? L.pad + L.safe.top + (screen !== 'play' ? L.btn * 0.8 + L.pad * 0.5 : 0) : H - L.pad - L.safe.bottom - L.btn * 1.4 - h;
+      const y = atTop ? -h + (h + rest) * s : H + (rest - H) * s;
       R.panel(W / 2 - w / 2, y, w, h, { unit: fs, fill: 'rgba(40,30,70,0.95)', border: COL.gold });
-      R.text('ACHIEVEMENT: ' + t.title, W / 2, y + fs * 4, { size: fs, color: COL.gold, align: 'center' });
-      R.text(t.sub + '  +' + t.coins, W / 2, y + fs * 13, { size: Math.max(2, fs - 1), color: COL.text, align: 'center' });
+      R.text(head, W / 2, y + fs * 4, { size: fs, color: COL.gold, align: 'center' });
+      R.text(sub, W / 2, y + fs * 13, { size: L.ty.tiny, color: COL.text, align: 'center' });
     }
     if (rankUp) drawRankUp();
     if (flash > 0) { ctx.fillStyle = 'rgba(255,255,255,' + Math.min(1, flash) + ')'; ctx.fillRect(0, 0, W, H); }
@@ -1964,6 +2144,7 @@ const Game = (() => {
 
   function boot() {
     load();
+    if (refundNote) toasts.push({ head: 'SPIN GROOVES REFUNDED', sub: 'SPIN CONTROL IS ON CLUB SETS NOW', coins: refundNote, t: 0 });
     canvas = document.getElementById('game');
     Render.init(canvas);
     Physics.calibrate();
@@ -1984,7 +2165,7 @@ const Game = (() => {
     layout();
     ensureMenuCourse();
     const ld = document.getElementById('loading'); if (ld) ld.remove();
-    if (DEBUG) window.__pt = { ids: () => uiButtons.map(b => b.id), btn: id => { const b = uiButtons.find(b => b.id === id); return b ? [(b.x + b.w / 2) * R.PS, (b.y + b.h / 2) * R.PS] : null; }, get shot() { return debugShot; }, get last() { return lastShot; }, get ball() { return ball; }, get phase() { return phase; }, get setup() { return setup; }, get anim() { return anim; }, get strokes() { return strokes; }, get birds() { return birds; }, get tapIn() { return tapIn; }, get react() { return react; }, get save() { return save; }, get rankUp() { return rankUp; }, openGallery };
+    if (DEBUG) window.__pt = { box: id => { const b = uiButtons.find(b => b.id === id); return b ? { x: b.x, y: b.y, w: b.w, h: b.h, ps: R.PS } : null; }, ids: () => uiButtons.map(b => b.id), btn: id => { const b = uiButtons.find(b => b.id === id); return b ? [(b.x + b.w / 2) * R.PS, (b.y + b.h / 2) * R.PS] : null; }, get shot() { return debugShot; }, get last() { return lastShot; }, get ball() { return ball; }, get phase() { return phase; }, get setup() { return setup; }, get anim() { return anim; }, get strokes() { return strokes; }, get birds() { return birds; }, get tapIn() { return tapIn; }, get react() { return react; }, get save() { return save; }, get rankUp() { return rankUp; }, get fps() { return fps; }, openGallery };
     requestAnimationFrame(frame);
   }
 
