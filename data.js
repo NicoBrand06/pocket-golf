@@ -62,7 +62,9 @@ const DATA = {
     overswingMax: 1.15,      // pull up to 115% (the red "overswing" zone)
     overswingDistBonus: 0.6, // +carry per unit past 100%  (115% => +9%)
     overswingErrorMult: 4,   // curve growth per unit past 100% (115% => x1.6)
-    minPower: 0.05,          // shorter pulls are ignored
+    powerCurve: 1.5,         // power = (pull / full pull) ^ this, up to 100%: short pulls get finer control
+                             // (a 40% pull = 25% power), a full pull is still 100%. 1 = the old straight line. Not used for putts
+    minPower: 0.05,          // pulls shorter than this fraction of a full backswing are ignored
     reversePx: 9,            // upward move (px) that starts the downswing
     abortUpFrac: 0.45,       // releasing early still swings if this much of the way up
 
@@ -128,7 +130,9 @@ const DATA = {
     { id: '8I', name: '8 IRON',  carry: 153, launch: 19.0, spin: 7400, err: 0.95, reticle: 4 },
     { id: '9I', name: '9 IRON',  carry: 140, launch: 21.5, spin: 8200, err: 0.92, reticle: 3.6 },
     { id: 'PW', name: 'P WEDGE', carry: 124, launch: 25.0, spin: 9000, err: 0.88, reticle: 3.2 },
-    { id: 'SW', name: 'S WEDGE', carry: 96,  launch: 31.0, spin: 9800, err: 0.85, reticle: 3, sandWedge: true },
+    { id: 'GW', name: 'G WEDGE', carry: 108, launch: 28.0, spin: 9400, err: 0.86, reticle: 3.1, spinExp: 1.5 },
+    { id: 'SW', name: 'S WEDGE', carry: 96,  launch: 31.0, spin: 9800, err: 0.85, reticle: 3, sandWedge: true, spinExp: 1.1 },
+    { id: 'LW', name: 'L WEDGE', carry: 70,  launch: 38.0, spin: 10400, err: 0.84, reticle: 2.8, lobWedge: true, spinExp: 0.9 },   // the chipping club: high, soft, little roll
     { id: 'PT', name: 'PUTTER',  carry: 0,   launch: 0,    spin: 0,    err: 0.6,  putter: true },
   ],
   /* ---- CLUB SETS (tiers): the whole bag. Everyone starts with RENTAL clubs.
@@ -140,8 +144,25 @@ const DATA = {
     { id: 'pro',    name: 'PRO SET',    price: 1200, dist: 1.00, err: 1.00, spinControl: 0.75 },
     { id: 'tour',   name: 'TOUR SET',   price: 3000, dist: 1.02, err: 0.88, spinControl: 1.00 },
   ],
+  /* ---- BACKSPIN vs SWING SIZE: a club's spin (above) is for a FULL swing. Shorter swings make
+     less:  spin = club spin x max(min, (carry / full carry) ^ exp).  exp 1.75 => a 50% swing has
+     ~30% of the spin, a 20-yard wedge chip ~4%, so chips release and roll out. */
+  SPIN_POWER: { exp: 1.75, min: 0.03 },   // a club's own spinExp overrides exp (lofted wedges keep more spin on short swings)
   DRIVER_OFF_DECK: 0.9,      // driver from fairway/rough: x carry
   SAND_WEDGE_LIE: 0.92,      // SW from sand ignores most of the sand penalty
+
+  /* -------------------------------------------------------------- PREVIEW */
+  /* Shot preview: the blue power line, the bird's-eye roll-out line and the 3D "hologram" all come
+     from ONE prediction of flight + bounces + roll (club, power, spin, shape, wind, lie, slope). */
+  PREVIEW: {
+    holo: true,              // default for the 3D hologram (players can switch it off in the pause menu)
+    holoMaxYds: 60,          // shown for shots shorter than this...
+    holoClubs: ['GW', 'SW', 'LW'],   // ...and always for these clubs
+    rollOutMinSet: 0,        // roll-out line + resting ghost need this club set or better (0 = RENTAL = everyone).
+                             // Raise it (e.g. 2 = PRO SET) to make the roll-out a perk instead of free forever
+    color: '#8ff4ff',        // the hologram's one colour (light cyan)
+    replanEvery: 0.08,       // seconds: while you hold an aim button the full plan is re-solved at most this often
+  },
 
   /* -------------------------------------------------------------- SHAPING */
   /* ---- SHOT SHAPE PAD: continuous. h = -1 full draw .. +1 full fade, v = -1 full low .. +1 full high.
@@ -178,7 +199,12 @@ const DATA = {
     windMinFactor: 0.45,     // wind strength at ground level (grows with height)
     windHeightRef: 22,       // yards up where full wind applies
     bounceMinVz: 1.1,        // below this vertical speed the ball starts rolling
-    spinCheck: 1.6,          // yd/s of speed removed per 1000rpm backspin on first bounce (x surface grip)
+    spinCheck: 1.6,          // yd/s of speed removed per 1000rpm backspin on first bounce (x surface grip)...
+    softLanding: 14,         // yd/s of LANDING VERTICAL speed: softer/shallower landings lose less speed on the bounce...
+    softLandingMin: 0.1,
+    softAngle: [20, 40],     // landing angle (deg): at/below the first a soft landing skids fully, at/above the second it digs in (lob wedge)     // ...down to this fraction of the usual loss (chips skid and release; full shots land harder than this)
+    checkFriction: 0.9,     // ...but never more than this x grip x (1 + bounce) x landing vertical speed:
+                             // a steep landing (full wedge) can bite, a shallow soft one (chip) can't, so it releases
     spinBackMax: 0.25,       // max spin-back as a fraction of landing speed
     topspinMax: 0.35,        // max extra release speed from topspin on the first bounce
     sideKick: 0.35,          // sideways kick on first bounce per 1000rpm sidespin

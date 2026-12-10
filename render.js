@@ -934,6 +934,48 @@ const Render = (() => {
     }
   }
 
+  /* Shot preview "hologram": one colour, solid pixels on the game grid (no alpha), dots that march
+     and flicker so it reads as a guide. h = { flight, ground, land, rest, color } with points
+     { x, y, z } where z = height above the ground. ground/rest are null when the roll-out is hidden. */
+  function drawHolo(h, time) {
+    const col = pack(rgb(h.color)), hi = pack(mix(rgb(h.color), [255, 255, 255], 0.6));
+    const march = (time * 14) | 0, q = {};
+    // dotted polyline in screen space: a dot every `gap` px, marching; a few dots blink off
+    const dotted = (pts, gap, size) => {
+      let acc = 0, n = 0;
+      for (let i = 1; i < pts.length; i++) {
+        const a = project(pts[i - 1].x, pts[i - 1].y, pts[i - 1].z, q); if (!a) continue;
+        const ax = a.x, ay = a.y;
+        const b = project(pts[i].x, pts[i].y, pts[i].z, q); if (!b) continue;
+        const len = Math.hypot(b.x - ax, b.y - ay), steps = Math.max(1, Math.ceil(len));
+        for (let k = 0; k < steps; k++, acc++) {
+          if ((acc + march) % gap) continue;
+          n++;
+          if (hash2(n, march >> 1) < 0.12) continue;   // flicker
+          const t = k / steps, x = ax + (b.x - ax) * t, y = ay + (b.y - ay) * t;
+          pset(x, y, col); if (size > 1) { pset(x + 1, y, col); pset(x, y + 1, col); pset(x + 1, y + 1, hi); }
+        }
+      }
+    };
+    dotted(h.flight, 3, PS >= 3 ? 1 : 2);   // chunkier dots on fine pixel grids so the arc reads
+    // pulsing landing ring
+    const pulse = 0.9 + 0.25 * Math.sin(time * 6), rr = 1.5 * pulse, n = 22;
+    for (let i = 0; i < n; i++) {
+      if ((i + march) % 3 === 0) continue;
+      const a = i / n * TAU, p = project(h.land.x + Math.cos(a) * rr, h.land.y + Math.sin(a) * rr, 0, q);
+      if (p) pset(p.x, p.y, i % 2 ? col : hi);
+    }
+    if (!h.ground) return;
+    dotted(h.ground, 3, 1);
+    // ghost ball where it stops: a dithered (every other pixel) disc, see-through without alpha
+    const p = project(h.rest.x, h.rest.y, 0, q); if (!p) return;
+    const d = Math.max(2, Math.round(0.09 * p.k)), r = d / 2, cx = Math.round(p.x), cy = Math.round(p.y - r);
+    for (let y = -Math.ceil(r); y <= Math.ceil(r); y++) for (let x = -Math.ceil(r); x <= Math.ceil(r); x++) {
+      if (x * x + y * y > r * r + 0.5) continue;
+      if (((cx + x + cy + y + (march >> 2)) & 1) === 0) pset(cx + x, cy + y, x * x + y * y > (r - 1) * (r - 1) ? col : hi);
+    }
+  }
+
   function drawPuttLine(line, time) {
     const col = [255, 255, 255];
     const n = Math.ceil(line.len / 0.25);
@@ -1738,6 +1780,7 @@ const Render = (() => {
     if (scene.slopes) drawSlopes(time);
     if (scene.cup) drawCup(course.pin);
     if (scene.aimPath) drawAimPath(scene.aimPath, time);
+    if (scene.holo) drawHolo(scene.holo, time);
     if (scene.reticle) drawReticle(scene.reticle, time);
     if (scene.puttLine) drawPuttLine(scene.puttLine, time);
     const ball = scene.ball;

@@ -30,6 +30,11 @@ const Physics = (() => {
     };
   }
 
+  // backspin for a swing that carries `carry` yards (full-swing spin scaled down for shorter swings)
+  function spinFor(club, carry) {
+    const S = DATA.SPIN_POWER;
+    return club.spin * Math.max(S.min, Math.pow(Math.min(1, carry / club.carry), club.spinExp || S.exp));
+  }
   function launch(ball, shot, course) {
     const la = shot.launch * DEG, h = shot.dir;
     const vh = shot.speed * Math.cos(la);
@@ -147,12 +152,28 @@ const Physics = (() => {
     if (sp.hazard) { ball.phase = 'water'; ball.hazardSurf = s; ball.vx = ball.vy = ball.vz = 0; return; }
     if (sp.oob) { ball.phase = 'oob'; ball.vx = ball.vy = ball.vz = 0; return; }
 
+    const vzIn = Math.max(0, -ball.vz);   // landing vertical speed: steep landings grip harder
     ball.vz = -ball.vz * sp.rest;
-    ball.vx *= sp.keep; ball.vy *= sp.keep;
+    {   // horizontal speed lost on the bounce: (1 - keep) of it for a normal landing; a slow, soft landing
+        // (chip, bump-and-run) skids instead of digging in, so it keeps more speed and rolls out
+      const h0 = Math.hypot(ball.vx, ball.vy);
+      if (h0 > 1e-6) {
+        if (ball.bounces === 0) {   // set by the landing, kept for its little hops
+          const steep = (Math.atan2(vzIn, h0) / DEG - P.softAngle[0]) / (P.softAngle[1] - P.softAngle[0]);
+          ball.soft = Math.max(Math.min(1, vzIn / P.softLanding), Math.min(1, Math.max(0, steep)));   // hard OR steep landings dig in
+        }
+        const soft = ball.soft === undefined ? 1 : ball.soft;   // steep or hard landings dig in, shallow soft ones skid
+        const k = 1 - (1 - sp.keep) * (P.softLandingMin + (1 - P.softLandingMin) * soft);
+        ball.vx *= k; ball.vy *= k;
+      }
+    }
     if (ball.bounces === 0) {
       const hv = Math.hypot(ball.vx, ball.vy);
       if (hv > 1e-4) {
-        const red = P.spinCheck * sp.grip * (ball.back + (ball.check || 0)) / 1000;
+        // spin check (+ backspin slows, - topspin releases), limited by friction from how hard it lands
+        const lim = P.checkFriction * sp.grip * (1 + sp.rest) * vzIn;
+        let red = P.spinCheck * sp.grip * (ball.back + (ball.check || 0)) / 1000;
+        if (red > lim) red = lim; else if (red < -lim) red = -lim;
         let nv = hv - red;
         if (nv < -hv * P.spinBackMax) nv = -hv * P.spinBackMax;
         if (nv > hv * (1 + P.topspinMax)) nv = hv * (1 + P.topspinMax);   // topspin: releases forward, capped
@@ -249,6 +270,25 @@ const Physics = (() => {
     return { x: b.x, y: b.y, carry: Math.hypot(b.x - x, b.y - y), apex: b.maxZ, time: b.t, path };
   }
 
+  // Whole shot on the real course: flight, bounces and roll, until it stops (or holes / finds water).
+  // Same physics as the live ball (no trees). Used for the blue power line, roll-out line and hologram.
+  //   flight: points in the air before the first landing; ground: bounces + roll after it (z = height)
+  function predictFull(x, y, z, shot, env) {
+    const b = newBall(x, y, z);
+    launch(b, shot, env.course);
+    const e = { course: env.course || FLAT, wind: env.wind, windMul: env.windMul, full: false };
+    const flight = [{ x, y, z }], ground = [];
+    let n = 0, land = null;
+    while ((b.phase === 'flight' || b.phase === 'roll') && n++ < 4000) {
+      step(b, P.dt, e);
+      if (!land && b.landed) { land = { x: b.landX, y: b.landY, z: e.course.heightAt(b.landX, b.landY) }; flight.push(land); ground.push(land); continue; }
+      if (n % 3 === 0) (land ? ground : flight).push({ x: b.x, y: b.y, z: b.z });
+    }
+    const rest = { x: b.x, y: b.y, z: b.z };
+    if (land) ground.push(rest); else land = rest;
+    return { land, rest, flight, ground, phase: b.phase, carry: b.carry || Math.hypot(land.x - x, land.y - y), apex: b.maxZ };
+  }
+
   // Full simulation on a flat surface (calibration + estimates)
   function simulateTotal(shot, flatCourse) {
     const b = newBall(0, 0, 0);
@@ -267,9 +307,11 @@ const Physics = (() => {
     for (const c of DATA.CLUBS) {
       if (c.putter) continue;
       const sp = [], ca = [];
-      let last = -1;
+      let last = -1, guess = c.carry * 0.05;
       for (let v = 6; v <= 130; v += 2) {
-        const r = predict(0, 0, 0, { speed: v, launch: c.launch, dir: 0, back: c.spin, side: 0 }, { course: FLAT });
+        // spin depends on the carry, which depends on the spin: settle it in a few passes
+        let r = null;
+        for (let k = 0; k < 3; k++) { r = predict(0, 0, 0, { speed: v, launch: c.launch, dir: 0, back: spinFor(c, guess), side: 0 }, { course: FLAT }); guess = r.carry; }
         if (r.carry <= last) break; // keep monotonic
         sp.push(v); ca.push(r.carry); last = r.carry;
       }
@@ -302,5 +344,5 @@ const Physics = (() => {
   function speedFor(club, carry) { const t = tables[club.id]; return Math.max(1, interp(t.ca, t.sp, Math.max(0.5, carry))); }
   function puttSpeedFor(dist) { return interp(puttTable.di, puttTable.sp, Math.max(0.05, dist)); }
 
-  return { newBall, launch, launchPutt, step, predict, simulateTotal, calibrate, speedFor, puttSpeedFor, FLAT, tables: () => tables };
+  return { newBall, launch, launchPutt, step, predict, simulateTotal, predictFull, calibrate, speedFor, puttSpeedFor, spinFor, FLAT, FLAT_GREEN, tables: () => tables };
 })();

@@ -44,7 +44,11 @@ College students on phones and laptops: short sessions, often one-handed, someti
 
 ## Playtest learnings
 
-[TO FILL]
+A running log, newest last.
+
+- **Playtest 1 (2026-12-08, 1 friend):** found it fun and engaging, said the UI is easy to use. Issue: chips stopped dead instead of rolling out. Fixed by scaling spin with swing power and landing angle.
+- **Playtest 2 (2026-12-08):** the sounds didn't feel like golf. Rebuilt them all with Web Audio synthesis (no audio files): a ringing "tink" for the driver, a crisp click and turf thump for irons, a softer click for wedges, a low "tock" for the putter that gets louder with putt strength. Mishits sound duller. Also added landing thuds per surface, a sand "poof", a splash, a leaf rustle, a cup rattle, and a small cheer for birdie or better. Sound stays off by default, with a one-time hint on first launch.
+- **Playtest 3 (2026-12-08):** the short game was hard to judge. Added a gap wedge and a lob wedge. Short pulls now use a power curve (pull^1.5) for finer control. The blue line on the meter now means "this pull stops the ball at the target, roll included". Added a shot preview: a dotted 3D arc with landing ring, bounces, roll-out and a ghost ball for shots under 60 yd and every wedge, plus a roll-out line on the aim map. Measured on the range at the blue line: 10/20/40 yd chips with LW, SW and PW all finished within 2 yd of the target. A 20 yd LW chip needs a 37% pull.
 
 ## Roadmap
 

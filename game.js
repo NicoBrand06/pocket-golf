@@ -24,7 +24,7 @@ const Game = (() => {
   function defaults() {
     return {
       version: DATA.VERSION,
-      settings: { sound: false, hint: false, puttHint: false },
+      settings: { sound: false, hint: false, puttHint: false, holo: DATA.PREVIEW.holo, soundHint: false },
       stats: { rounds: 0, holes: 0, longestDrive: 0, bestToPar: null, purchases: 0, perfectStreak: 0 },
       upgrades: { dist: 0, forg: 0 },
       owned: { clubs: ['rental'], balls: ['range'], trails: ['none'], outfits: ['classic'], hats: ['cap', 'none'], skins: ['steel'], themes: ['coastal'] },
@@ -83,49 +83,163 @@ const Game = (() => {
   }
 
   // =============================================================== SOUND
+  /* ================================================================ SOUND
+     Everything is synthesised with the Web Audio API (no audio files). Each recipe draws into
+     `out` at time `t` on context `a`, so the same code plays live or renders offline (debug).
+     Recipes are modelled on real golf: a bright metal "tink" for the driver, a tight click + turf
+     thump for irons, a soft click for wedges, a low "tock" for the putter. Strike quality q
+     (1 = PERFECT ... 0 = bad mishit) makes the click crisper or duller, so the sound tells you
+     how well you hit it. Every sound gets +/-3% pitch variation. Volumes are gentle. */
   const Sound = (() => {
-    let ac = null, nbuf = null;
+    let ac = null, master = null;
+    const noiseBufs = new WeakMap();
     function ensure() {
-      if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return null; } }
+      if (!ac) {
+        try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return null; }
+        master = chain(ac);
+      }
       if (ac.state === 'suspended') ac.resume();
-      if (!nbuf) { nbuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate); const d = nbuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
       return ac;
     }
-    function tone(freq, dur, type, vol, slide, delay) {
-      const a = ensure(); if (!a) return;
-      const t = a.currentTime + (delay || 0);
+    // master: gentle overall level + a soft compressor so stacked sounds never get harsh
+    function chain(a) {
+      const g = a.createGain(); g.gain.value = 0.55;
+      const c = a.createDynamicsCompressor(); c.threshold.value = -18; c.knee.value = 12; c.ratio.value = 4; c.attack.value = 0.002; c.release.value = 0.12;
+      g.connect(c); c.connect(a.destination);
+      return g;
+    }
+    function noiseBuf(a) {
+      let b = noiseBufs.get(a);
+      if (!b) { b = a.createBuffer(1, a.sampleRate, a.sampleRate); const d = b.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; noiseBufs.set(a, b); }
+      return b;
+    }
+    const vary = () => 1 + (Math.random() - 0.5) * 0.06;   // +/-3% pitch
+    // short decaying sine/triangle "partial" (ring, body, thump). f1 = optional end frequency
+    function osc(a, out, t, f, dur, vol, type, f1, attack) {
       const o = a.createOscillator(), g = a.createGain();
-      o.type = type || 'square'; o.frequency.setValueAtTime(freq, t);
-      if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(20, freq + slide), t + dur);
-      g.gain.setValueAtTime(vol || 0.06, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-      o.connect(g); g.connect(a.destination); o.start(t); o.stop(t + dur + 0.03);
+      o.type = type || 'sine'; o.frequency.setValueAtTime(f, t);
+      if (f1) o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+      const at = attack || 0.001;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + at); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(out); o.start(t); o.stop(t + dur + 0.02);
     }
-    function noise(dur, vol, freq, delay) {
+    // filtered noise burst. type: lowpass / highpass / bandpass; f1 = optional filter sweep end
+    function nz(a, out, t, dur, vol, type, f, q, attack, f1) {
+      const s = a.createBufferSource(), fl = a.createBiquadFilter(), g = a.createGain();
+      s.buffer = noiseBuf(a); s.loop = true;
+      fl.type = type; fl.frequency.setValueAtTime(f, t); if (f1) fl.frequency.exponentialRampToValueAtTime(f1, t + dur); fl.Q.value = q || 0.8;
+      const at = attack || 0.001;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + at); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      s.connect(fl); fl.connect(g); g.connect(out); s.start(t, Math.random() * 0.5); s.stop(t + dur + 0.02);
+    }
+    const R = {
+      // ---- club strikes. o = { kind: driver|wood|iron|wedge, q: 0..1 quality, power: 0..1.15 }
+      strike(a, out, t, o) {
+        const v = vary(), q = clamp(o.q === undefined ? 1 : o.q, 0, 1), p = clamp(o.power || 1, 0.05, 1.15);
+        const chip = o.kind === 'wedge' && p < 0.5;
+        const vol = (o.kind === 'wedge' ? (chip ? 0.35 + 0.6 * p : 0.75) : 1) * (0.55 + 0.45 * Math.min(1, p));
+        const bright = 0.55 + 0.45 * q;                   // mishits are duller and lower...
+        const thud = (1 - q);                              // ...with a dead "thud" underneath
+        if (o.kind === 'driver' || o.kind === 'wood') {
+          // "tink / crack": a very short bright transient + quick filtered-noise burst, metal ring (more for the driver)
+          const ring = o.kind === 'driver' ? 0.09 : 0.06;
+          nz(a, out, t, 0.012, 0.55 * vol, 'highpass', 5200 * bright * v, 0.7);
+          nz(a, out, t, 0.07, 0.32 * vol, 'bandpass', 3400 * bright * v, 1.2, 0.002, 1800 * bright * v);
+          osc(a, out, t, 1850 * bright * v, ring * (0.5 + 0.5 * q), 0.16 * vol * q + 0.02, 'sine');
+          osc(a, out, t, 3350 * bright * v, ring * 0.6 * (0.4 + 0.6 * q), 0.09 * vol * q + 0.01, 'sine');
+          osc(a, out, t, 210 * v, 0.05, 0.16 * vol, 'sine', 140);
+          if (thud > 0.15) osc(a, out, t, 150 * v, 0.09, 0.3 * vol * thud, 'triangle', 90);
+        } else {
+          // irons / wedges: tighter, lower "click / thwack", then a turf thump and a brush of noise (the divot)
+          const w = o.kind === 'wedge', cf = (w ? 2300 : 2700) * bright * v;
+          nz(a, out, t, w ? 0.01 : 0.012, (w ? 0.4 : 0.55) * vol, 'bandpass', cf, 1.4);
+          osc(a, out, t, (w ? 1250 : 1100) * bright * v, 0.03, (w ? 0.1 : 0.15) * vol * (0.4 + 0.6 * q), 'triangle');
+          osc(a, out, t + 0.006, 120 * v, 0.07, (w ? 0.18 : 0.26) * vol, 'sine', 70);             // turf thump
+          nz(a, out, t + 0.008, chip ? 0.05 : 0.12, (chip ? 0.05 : 0.13) * vol, 'bandpass', 1500 * v, 0.6, 0.01, 700);   // divot brush
+          if (thud > 0.15) osc(a, out, t, 130 * v, 0.1, 0.32 * vol * thud, 'triangle', 80);
+        }
+      },
+      // ---- putter: a soft, low "tock"; volume follows putt strength (s 0..1)
+      putt(a, out, t, o) {
+        const v = vary(), s = clamp(o.power || 0.5, 0.05, 1.12), vol = 0.12 + 0.42 * Math.min(1, s);
+        osc(a, out, t, 640 * v, 0.045, 0.32 * vol, 'sine', 560);
+        osc(a, out, t, 1450 * v, 0.018, 0.12 * vol, 'triangle');
+        nz(a, out, t, 0.014, 0.16 * vol, 'bandpass', 1900 * v, 1.5);
+      },
+      // ---- ball landing. surf: fairway | rough | green | sand ; hard 0..1 (first landing = 1)
+      land(a, out, t, o) {
+        const v = vary(), h = clamp(o.hard === undefined ? 1 : o.hard, 0.15, 1);
+        if (o.surf === 'sand') {   // muffled "poof"
+          nz(a, out, t, 0.18, 0.22 * h, 'bandpass', 650 * v, 0.7, 0.012, 380);
+          osc(a, out, t, 90 * v, 0.08, 0.1 * h, 'sine', 60);
+          return;
+        }
+        const g = o.surf === 'green' ? 0.45 : o.surf === 'rough' ? 0.7 : 1;   // quieter on the green
+        osc(a, out, t, 95 * v, 0.07, 0.3 * g * h, 'sine', 55);                // soft thud
+        nz(a, out, t, 0.05, 0.08 * g * h, 'lowpass', 700 * v, 0.7);
+        if (o.surf === 'rough') nz(a, out, t + 0.005, 0.14, 0.06 * h, 'bandpass', 2600 * v, 0.6, 0.01);   // grass brush
+      },
+      // ---- water: splash (bright noise sweep down) + a few bubbles
+      splash(a, out, t) {
+        const v = vary();
+        nz(a, out, t, 0.45, 0.32, 'bandpass', 3200 * v, 0.6, 0.004, 700);
+        nz(a, out, t, 0.25, 0.2, 'lowpass', 600 * v, 0.7, 0.003);
+        for (let i = 0; i < 4; i++) osc(a, out, t + 0.12 + i * 0.07 + Math.random() * 0.04, (380 + Math.random() * 300) * v, 0.05, 0.05, 'sine', (900 + Math.random() * 400) * v);
+      },
+      // ---- tree: leafy rustle (crackly bursts of bright noise) + a small woody knock
+      tree(a, out, t) {
+        const v = vary();
+        for (let i = 0; i < 9; i++) nz(a, out, t + i * 0.028 + Math.random() * 0.02, 0.04 + Math.random() * 0.05, 0.06 + Math.random() * 0.06, 'highpass', (3000 + Math.random() * 2500) * v, 0.7);
+        osc(a, out, t, 420 * v, 0.05, 0.12, 'triangle', 300);
+      },
+      // ---- cup: rattle around the rim (quick metallic ticks, speeding up) then a hollow drop
+      cup(a, out, t) {
+        const v = vary(); let tt = t;
+        for (let i = 0; i < 4; i++) {
+          osc(a, out, tt, (2600 - i * 180) * v, 0.025, 0.08 - i * 0.012, 'triangle');
+          nz(a, out, tt, 0.012, 0.06, 'bandpass', 4200 * v, 2);
+          tt += 0.075 - i * 0.015;
+        }
+        osc(a, out, tt + 0.02, 230 * v, 0.16, 0.3, 'sine', 120);   // drops in: hollow "thunk"
+        osc(a, out, tt + 0.02, 460 * v, 0.06, 0.08, 'triangle', 300);
+      },
+      // ---- small crowd cheer (birdie or better). big = eagle / ace
+      cheer(a, out, t, o) {
+        const big = o && o.big, len = big ? 2.2 : 1.5, v = vary();
+        for (let i = 0; i < 3; i++) nz(a, out, t + i * 0.05, len, (big ? 0.12 : 0.08), 'bandpass', (900 + i * 450) * v, 1.1, 0.25);   // voices
+        const claps = big ? 34 : 18;
+        for (let i = 0; i < claps; i++) nz(a, out, t + 0.15 + Math.random() * (len - 0.4), 0.025, 0.05 + Math.random() * 0.05, 'highpass', 1400 + Math.random() * 1200, 0.8);
+      },
+      // ---- swing whoosh: band of noise sweeping down, louder for bigger swings
+      swing(a, out, t, o) {
+        const p = clamp((o && o.power) || 1, 0.1, 1.15), v = vary();
+        nz(a, out, t, 0.12 + 0.08 * p, 0.035 + 0.05 * p, 'bandpass', 1800 * v, 1.2, 0.05, 600);
+      },
+      // ---- UI
+      click(a, out, t) { osc(a, out, t, 660 * vary(), 0.05, 0.05, 'square'); },
+      coin(a, out, t) { osc(a, out, t, 988, 0.05, 0.05, 'square'); osc(a, out, t + 0.05, 1319, 0.1, 0.05, 'square'); },
+      bad(a, out, t) { osc(a, out, t, 240, 0.3, 0.06, 'sawtooth', 120); },
+      ace(a, out, t) { for (let i = 0; i < 10; i++) osc(a, out, t + i * 0.08, 523 * Math.pow(2, (i % 5) / 4), 0.16, 0.07, 'square'); R.cheer(a, out, t + 0.2, { big: true }); },
+    };
+    function play(n, o) {
+      if (!save.settings.sound || !R[n]) return;
       const a = ensure(); if (!a) return;
-      const t = a.currentTime + (delay || 0);
-      const s = a.createBufferSource(), f = a.createBiquadFilter(), g = a.createGain();
-      s.buffer = nbuf; f.type = 'lowpass'; f.frequency.value = freq || 1500;
-      g.gain.setValueAtTime(vol || 0.1, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-      s.connect(f); f.connect(g); g.connect(a.destination); s.start(t); s.stop(t + dur + 0.03);
+      R[n](a, master, a.currentTime + 0.005, o || {});
     }
-    function play(n) {
-      if (!save.settings.sound) return;
-      switch (n) {
-        case 'click': tone(660, 0.05, 'square', 0.03); break;
-        case 'swing': noise(0.16, 0.06, 2600); break;
-        case 'hit': tone(200, 0.08, 'triangle', 0.18, -90); noise(0.05, 0.12, 5000); break;
-        case 'putt': tone(520, 0.05, 'triangle', 0.1); break;
-        case 'land': tone(110, 0.08, 'triangle', 0.1, -40); break;
-        case 'cup': tone(880, 0.08, 'square', 0.05); tone(1320, 0.14, 'square', 0.05, 0, 0.09); break;
-        case 'splash': noise(0.5, 0.18, 900); break;
-        case 'tree': noise(0.25, 0.09, 3200); break;
-        case 'cheer': [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.18, 'square', 0.05, 0, i * 0.09)); break;
-        case 'coin': tone(988, 0.05, 'square', 0.035); tone(1319, 0.1, 'square', 0.035, 0, 0.05); break;
-        case 'bad': tone(240, 0.3, 'sawtooth', 0.04, -120); break;
-        case 'ace': for (let i = 0; i < 10; i++) tone(523 * Math.pow(2, (i % 5) / 4), 0.16, 'square', 0.05, 0, i * 0.08); break;
-      }
+    // debug: render a sound offline and return simple measurements (length, peak, loudness, brightness)
+    async function analyse(n, o) {
+      const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext, sr = 44100;
+      const a = new OAC(1, Math.round(sr * 3), sr);
+      R[n](a, chain(a), 0.01, o || {});
+      const d = (await a.startRendering()).getChannelData(0);
+      let peak = 0, sum = 0, last = 0, zc = 0;
+      for (let i = 0; i < d.length; i++) { const x = Math.abs(d[i]); if (x > peak) peak = x; sum += d[i] * d[i]; if (x > 0.003) last = i; if (i && (d[i] >= 0) !== (d[i - 1] >= 0)) zc++; }
+      const len = Math.max(1, last), rms = Math.sqrt(sum / len);
+      // brightness: zero-crossing rate over the audible part (Hz)
+      let z2 = 0; for (let i = 1; i <= len; i++) if ((d[i] >= 0) !== (d[i - 1] >= 0)) z2++;
+      return { ms: Math.round(len / sr * 1000), peakDb: +(20 * Math.log10(peak + 1e-9)).toFixed(1), rmsDb: +(20 * Math.log10(rms + 1e-9)).toFixed(1), brightHz: Math.round(z2 / 2 / (len / sr)) };
     }
-    return { play, ensure };
+    return { play, ensure, analyse, recipes: R };
   })();
 
   // ================================================================ STATE
@@ -183,6 +297,7 @@ const Game = (() => {
     }
     round = { mode, themeId, holes, i: 0, scores: [], coins: 0, parStreak: 0, dateKey: dateKey(), unlocks: [], awards: [] };
     persist();
+    if (!save.settings.soundHint) { save.settings.soundHint = true; persist(); }   // the sound hint is shown on the first visit only
     doFade(() => { screen = 'play'; paused = false; loadHole(0); });
   }
 
@@ -237,6 +352,8 @@ const Game = (() => {
     const room = DATA.XP.rangeCap - (round.xp || 0);
     if (room > 0) addXP(Math.min(n, room));
   }
+  // which strike sound a club makes
+  function soundKind(i) { const k = clubKind(i); return k === 'iron' && /W$/.test(CLUBS[i].id) ? 'wedge' : k; }   // PW GW SW LW
   function clubKind(i) { const id = CLUBS[i].id; return id === 'DR' ? 'driver' : id === '3W' ? 'wood' : id === 'PT' ? 'putter' : 'iron'; }
 
   function setupShot() {
@@ -260,7 +377,11 @@ const Game = (() => {
     const d = distTo(ball, hole.pin) + (hole.heightAt(hole.pin.x, hole.pin.y) - ball.z);
     if (round.mode === 'range') return 4;
     if (lie === SURF.TEE && hole.par >= 4) return DR;
-    for (let i = PUTTER - 1; i >= 1; i--) {
+    if (lie === SURF.SAND || lie === SURF.BEACH) {   // bunkers: the sand wedge if it gets there
+      const sw = CLUBS.findIndex(c => c.sandWedge);
+      if (sw > 0 && CLUBS[sw].carry * lieMult(sw, lie) >= d) return sw;
+    }
+    for (let i = PUTTER - 1; i >= 1; i--) {   // shortest club that gets there (the lob wedge around the green)
       const c = CLUBS[i];
       const roll = Math.min(10, (c.total - c.carry) * 0.45);
       if (c.carry * lieMult(i, lie) + roll >= d) return i;
@@ -275,7 +396,7 @@ const Game = (() => {
     const over = Math.max(0, power - 1);
     let carry = c.carry * Math.min(power, 1) * (1 + over * S.overswingDistBonus);
     carry *= (1 - Math.abs(te) * S.tempoDistLoss) * lieMult(setup.club, lie) * (1 + upg('dist')) * b.dist * (1 + rank().dist);
-    let launch = c.launch, spin = c.spin * (sp.spin || 1) * b.spin, side = pathEff * S.curvePerDeg;
+    let launch = c.launch, spin = Physics.spinFor(c, carry) * (sp.spin || 1) * b.spin, side = pathEff * S.curvePerDeg;
     // shot shape pad (continuous): each effect scales with how far the dot is from center
     const sh = DATA.SHAPING, h = setup.shapeH, v = setup.shapeV;
     const lerp1 = (k, edge) => 1 + (edge - 1) * k;
@@ -292,6 +413,18 @@ const Game = (() => {
     if (perfect) carry *= 1 + S.perfectBonus;
     return { speed: Physics.speedFor(c, carry), launch, dir: setup.aim, back: spin, side, carry, check };  // always starts on the aim line
   }
+  // debug (?debug=1): hit one shot with the real shot maths on a flat surface, no wind.
+  // power is searched so the ball carries `carry` yards (0 = full swing). Returns carry / roll / total.
+  function simShot(clubId, carry, o) {
+    o = o || {};
+    const keep = setup, ci = CLUBS.findIndex(c => c.id === clubId);
+    setup = Object.assign({}, setup, { club: ci, lie: SURF.FAIRWAY, shapeH: o.h || 0, shapeV: o.v || 0, spin: o.spin || 0 });
+    const run = pw => { const p = shotParams(pw, 0, 0, false); return Physics.simulateTotal(p, o.fairway ? Physics.FLAT : Physics.FLAT_GREEN); };
+    let pw = 1, r = run(1);
+    if (carry) { let lo = 0.02, hi = 1; for (let i = 0; i < 30; i++) { pw = (lo + hi) / 2; r = run(pw); if (r.carry < carry) lo = pw; else hi = pw; } }
+    setup = keep;
+    return { club: clubId, power: +pw.toFixed(3), carry: +r.carry.toFixed(1), roll: +(r.total - r.carry).toFixed(1), total: +r.total.toFixed(1) };
+  }
   function windMul() {
     const sh = DATA.SHAPING, v = setup.shapeV;
     return ballItem().wind * (v > 0 ? 1 + (sh.high.wind - 1) * v : 1 + (sh.low.wind - 1) * -v);
@@ -306,6 +439,7 @@ const Game = (() => {
 
   function autoAim() {
     if (setup.putting) { setup.aim = Math.atan2(hole.pin.x - ball.x, hole.pin.y - ball.y); updatePrediction(); return; }
+    setup.planTarget = null;   // stop at the pin (a spot dragged on the map sets its own target)
     if (round.mode === 'range') { setup.aim = 0; updatePrediction(); return; }
     const c = CLUBS[setup.club], lm = lieMult(setup.club, setup.lie);
     const reach = c.carry * lm + Math.min(10, (c.total - c.carry) * 0.5);
@@ -319,16 +453,88 @@ const Game = (() => {
     updatePrediction();
   }
 
+  // ---- SHOT PLAN: one full prediction (flight + bounces + roll on the real slopes, with wind, spin,
+  // shape and lie) drives the blue power line, the bird's-eye roll-out line and the 3D hologram.
+  function simAt(power) {
+    const p = shotParams(power, 0, 0, true);   // the blue line is the PERFECT-strike line (a perfect strike adds S.perfectBonus)
+    return Physics.predictFull(ball.x, ball.y, ball.z, p, { course: hole, wind: hole.wind, windMul: windMul() });
+  }
+  // the blue line: the power that makes the ball STOP at the target (the pin, or the spot dragged on the map)
+  function solvePlan() {
+    const tg = setup.planTarget || hole.pin;
+    const sx = Math.sin(setup.aim), sy = Math.cos(setup.aim);
+    const along = q => (q.x - ball.x) * sx + (q.y - ball.y) * sy;
+    const D = along(tg), full = simAt(1), fFull = along(full.rest) - D;
+    const off = Math.abs(wrap(Math.atan2(tg.x - ball.x, tg.y - ball.y) - setup.aim));
+    let plan = { power: 1, sim: full, reach: false };
+    if (D > 1 && off < 0.35 && fFull >= 0) {   // reachable and roughly on the aim line: solve f(p) = 0 (secant, nearly linear)
+      let p0 = clamp(Math.pow(D / Math.max(1, along(full.rest)), 0.9), minPow(), 1), s0 = simAt(p0), f0 = along(s0.rest) - D;
+      let p1 = 1, f1 = fFull, best = { p: p0, s: s0, f: f0 };
+      for (let i = 0; i < 6 && Math.abs(best.f) > 0.25; i++) {
+        const p2 = clamp(p1 - f1 * (p1 - p0) / ((f1 - f0) || 1e-6), minPow(), 1);
+        const s2 = simAt(p2), f2 = along(s2.rest) - D;
+        if (Math.abs(f2) < Math.abs(best.f)) best = { p: p2, s: s2, f: f2 };
+        p0 = p1; f0 = f1; p1 = p2; f1 = f2;
+      }
+      plan = { power: best.p, sim: best.s, reach: true };
+    }
+    plan.fullCarry = full.carry;
+    return plan;
+  }
+  function refreshPlan() {
+    const t0 = performance.now();
+    let pl = solvePlan();
+    // auto aim: also correct the direction so the ball STOPS at the pin (wind, curve and slope on the roll)
+    if (!setup.aimManual && pl.reach && round.mode !== 'range') {
+      const tg = setup.planTarget || hole.pin;
+      const err = wrap(Math.atan2(pl.sim.rest.x - ball.x, pl.sim.rest.y - ball.y) - Math.atan2(tg.x - ball.x, tg.y - ball.y));
+      if (Math.abs(err) > 0.002) { setup.aim = wrap(setup.aim - err); pl = solvePlan(); }
+    }
+    planMs = performance.now() - t0;
+    const sm = pl.sim;
+    setup.plan = pl; setup.planDirty = false; setup.planT = time; setup.live = null;
+    setup.pred = { x: sm.land.x, y: sm.land.y, carry: sm.carry, path: sm.flight, fullCarry: pl.fullCarry };
+    setup.reticle = { x: sm.land.x, y: sm.land.y, r: CLUBS[setup.club].reticle || 4 };
+  }
+  let planMs = 0;   // debug: how long the last plan took
   function updatePrediction() {
     if (setup.putting) {
       const d = distTo(ball, hole.pin);
-      setup.pred = null;
+      setup.pred = null; setup.plan = null;
       setup.puttLine = { x: ball.x, y: ball.y, dir: setup.aim, len: clamp(d, 1, 22) };
       return;
     }
-    const pr = predict(true);
-    setup.pred = pr;
-    setup.reticle = { x: pr.x, y: pr.y, r: CLUBS[setup.club].reticle || 4 };
+    // re-solve now, or (while an aim button is held) at most every PREVIEW.replanEvery seconds
+    if (!setup.plan || time - (setup.planT || -9) >= DATA.PREVIEW.replanEvery) refreshPlan();
+    else setup.planDirty = true;
+  }
+  // per frame: finish a pending re-plan; while pulling back, predict at the current power (once per 0.5% change)
+  function updatePlan() {
+    if (!setup || setup.putting) return;
+    if (setup.planDirty && phase === 'aim' && time - setup.planT >= DATA.PREVIEW.replanEvery) refreshPlan();
+    if (phase === 'swing' && swing && swing.phase === 'back' && swing.power >= minPow() && holoOn()) {
+      if (!setup.live || Math.abs(setup.liveP - swing.power) >= 0.005) { setup.liveP = swing.power; setup.live = simAt(Math.min(swing.power, overMax())); }
+    }
+  }
+  // which club set the player has (index into CLUB_SETS)
+  const clubSetIdx = () => Math.max(0, DATA.CLUB_SETS.findIndex(c => c.id === clubSet().id));
+  // 3D hologram: chips and pitches (short carries, or a short-game wedge), if the player hasn't turned it off
+  function holoOn() {
+    if (!save.settings.holo || !setup || setup.putting || !setup.plan) return false;
+    return setup.plan.sim.carry < DATA.PREVIEW.holoMaxYds || DATA.PREVIEW.holoClubs.includes(CLUBS[setup.club].id);
+  }
+  const rollOutShown = () => clubSetIdx() >= DATA.PREVIEW.rollOutMinSet;
+  // hologram points for the renderer (height above the ground), rebuilt only when the prediction changes
+  let holoCache = { sim: null, roll: null, out: null };
+  function holoScene() {
+    const pulling = phase === 'swing' && swing && swing.phase === 'back';
+    if (!(phase === 'aim' || pulling) || !holoOn()) return null;   // gone the moment you swing
+    const sm = pulling && setup.live ? setup.live : setup.plan.sim, roll = rollOutShown();
+    if (holoCache.sim === sm && holoCache.roll === roll) return holoCache.out;
+    const rel = q => ({ x: q.x, y: q.y, z: Math.max(0, q.z - hole.heightAt(q.x, q.y)) });
+    const out = { flight: sm.flight.map(rel), ground: roll ? sm.ground.map(rel) : null, land: sm.land, rest: roll ? sm.rest : null, color: DATA.PREVIEW.color };
+    holoCache = { sim: sm, roll, out };
+    return out;
   }
 
   // ================================================================ CAMERA
@@ -367,6 +573,15 @@ const Game = (() => {
     return setup.putting ? base * PT.pullScale : base;
   }
   const overMax = () => setup.putting ? PT.overswingMax : S.overswingMax;
+  // pull (1 = a full backswing) -> power. Full swings use SWING.powerCurve below 100% so short swings
+  // have finer control; past 100% (overswing) it stays a straight line. Putts keep the straight line.
+  const minPow = () => powerOf(S.minPower);
+  // inverse of powerOf: the pull (what the meter shows) that gives power p
+  const pullOf = p => setup.putting || p >= 1 ? p : Math.pow(Math.max(0, p), 1 / S.powerCurve);   // minPower is a PULL fraction (tiny accidental pulls are ignored)
+  function powerOf(f) {
+    f = clamp(f, 0, overMax());
+    return setup.putting || f >= 1 ? f : Math.pow(f, S.powerCurve);
+  }
 
   function swingStart(x, y) {
     if (phase !== 'aim' || paused) return false;
@@ -383,10 +598,10 @@ const Game = (() => {
       const pull = y - sw.sy;
       if (pull > sw.maxPull) { sw.maxPull = pull; sw.topX = x; sw.topY = y; sw.topT = t; }
       if (y >= sw.topY - S.reversePx / R.PS * 0.5) sw.nearTopT = t;
-      sw.power = clamp(sw.maxPull / sw.pull, 0, overMax());
-      if (sw.topY - y > S.reversePx / R.PS && sw.power >= S.minPower) {
+      sw.power = powerOf(sw.maxPull / sw.pull);
+      if (sw.topY - y > S.reversePx / R.PS && sw.power >= minPow()) {
         sw.phase = 'down'; sw.downT0 = sw.nearTopT; sw.pause = sw.nearTopT - sw.topT;
-        Sound.play('swing');
+        if (!setup.putting) Sound.play('swing', { power: sw.power });
       }
     } else if (sw.phase === 'down') {
       if (y <= sw.sy) {
@@ -403,7 +618,7 @@ const Game = (() => {
       const upFrac = (sw.topY - y) / Math.max(1, sw.topY - sw.sy);
       if (upFrac >= S.abortUpFrac) { impact(x, y, now()); return; }
     }
-    cancelSwing(sw.power >= S.minPower && sw.phase === 'back' ? 'FLICK UP TO SWING' : null);
+    cancelSwing(sw.power >= minPow() && sw.phase === 'back' ? 'FLICK UP TO SWING' : null);
   }
   function cancelSwing(msg) {
     swing = null; phase = 'aim';
@@ -434,7 +649,7 @@ const Game = (() => {
     const t = now();
     if (sw.phase === 'back') {
       const e = t - sw.t0, om = overMax();
-      sw.power = e < S.keyFullTime ? e / S.keyFullTime : Math.min(om, 1 + (e - S.keyFullTime) / S.keyOverTime * (om - 1));
+      sw.power = e < S.keyFullTime ? powerOf(e / S.keyFullTime) : Math.min(om, 1 + (e - S.keyFullTime) / S.keyOverTime * (om - 1));
       if (sw.power >= om && sw.topT === null) sw.topT = t;
     } else if (sw.phase === 'down' && t - sw.downStart >= S.downswingAnim) {
       let te = 0;
@@ -446,9 +661,9 @@ const Game = (() => {
   }
   function keySwingRelease() {
     const sw = swing; if (!sw || sw.mode !== 'key' || sw.phase !== 'back') return;
-    if (sw.power < S.minPower) { cancelSwing(); return; }
+    if (sw.power < minPow()) { cancelSwing(); return; }
     sw.phase = 'down'; sw.downStart = now();
-    Sound.play('swing');
+    if (!setup.putting) Sound.play('swing', { power: sw.power });
   }
 
   // ================================================================ RESOLVE SHOT
@@ -500,14 +715,16 @@ const Game = (() => {
     anim.great = !putting && (perfect || (tempoLabel === 'PERFECT' && a <= S.pathDeadzone));
     anim.power = r.power;
     if (anim.stage !== 'down') { anim.stage = 'down'; anim.d = 0; anim.topPower = Math.min(1.15, r.power); anim.arc = []; }
-    pendingLaunch = { params, putting, perfect, hitStop: putting ? 0 : S.hitStop };
+    // strike quality for the sound: 1 = PERFECT; bad tempo, a crooked path or overswing make it duller
+    const q = perfect ? 1 : clamp(1 - 0.55 * Math.abs(r.te) - Math.max(0, a - S.pathDeadzone) / 18 - over * 2, 0, 0.92);
+    pendingLaunch = { params, putting, perfect, q, power: r.power, hitStop: putting ? 0 : S.hitStop };
     phase = 'down'; phaseT = 0;
   }
   let pendingLaunch = null;
   function launchBall() {
     const L0 = pendingLaunch; pendingLaunch = null;
-    if (L0.putting) { Physics.launchPutt(ball, Physics.puttSpeedFor(L0.params.dist), L0.params.dir, hole); Sound.play('putt'); }
-    else { Physics.launch(ball, L0.params, hole); Sound.play('hit'); impactFx(); if (L0.perfect) shake = Math.max(shake, 0.25); }
+    if (L0.putting) { Physics.launchPutt(ball, Physics.puttSpeedFor(L0.params.dist), L0.params.dir, hole); Sound.play('putt', { power: L0.params.dist / PT.maxDistYd }); }
+    else { Physics.launch(ball, L0.params, hole); Sound.play('strike', { kind: soundKind(setup.club), q: L0.q, power: L0.power }); impactFx(); if (L0.perfect) shake = Math.max(shake, 0.25); }
     phase = 'flight'; phaseT = 0; followT = 0; fast = false; trail = [];
     anim.stage = 'follow'; anim.f = 0; anim.ft = 0;
     anim.fMax = clamp(0.5 + anim.power * 0.55, 0.62, 1);
@@ -599,17 +816,18 @@ const Game = (() => {
         landFx(e.x, e.y, e.surf, true);
       } else if (e.type === 'bounce') landFx(e.x, e.y, e.surf, false);
       else if (e.type === 'tree') { Sound.play('tree'); for (let i = 0; i < 18; i++) burst(e.x, e.y, Math.max(1, e.z - hole.heightAt(e.x, e.y)), R.css(R.rgb(hole.theme.tree.mid)), Math.random() * TAU, 3, 0.15, 1.0); }
-      else if (e.type === 'lip') Sound.play('land');
+      else if (e.type === 'lip') Sound.play('land', { surf: 'green', hard: 0.3 });
     }
     if (ball.phase === 'rest') onRest();
     else if (ball.phase === 'holed') { if (sinkAt < 0) sinkAt = time; onHoled(); }
     else if (ball.phase === 'water') onHazard('water');
     else if (ball.phase === 'oob') onHazard('oob');
   }
+  const landSurf = s => s === SURF.GREEN || s === SURF.FRINGE ? 'green' : s === SURF.ROUGH || s === SURF.DEEP ? 'rough' : 'fairway';
   function landFx(x, y, s, first) {
-    if (s === SURF.SAND || s === SURF.BEACH) { ring(x, y, '#f2e4b8', first ? 26 : 8, 3, 0.14, 0.8, 3); Sound.play('land'); }
+    if (s === SURF.SAND || s === SURF.BEACH) { ring(x, y, '#f2e4b8', first ? 26 : 8, 3, 0.14, 0.8, 3); Sound.play('land', { surf: 'sand', hard: first ? 1 : 0.35 }); }
     else if (s === SURF.WATER) { }
-    else if (first) { ring(x, y, R.css(R.rgb(hole.theme.ground[s] || '#88aa55')), 8, 2, 0.08, 0.5, 2); Sound.play('land'); }
+    else if (first) { ring(x, y, R.css(R.rgb(hole.theme.ground[s] || '#88aa55')), 8, 2, 0.08, 0.5, 2); Sound.play('land', { surf: landSurf(s) }); }
   }
 
   function onRest() {
@@ -661,7 +879,7 @@ const Game = (() => {
       else if (u < 0.45) T.anim = { stage: 'putt', s: -sm01((u - 0.22) / 0.23) };
       else {
         T.anim = { stage: 'putt', s: Math.min(1, -1 + 2 * (u - 0.45) / 0.14) };
-        if (!T.struck && u >= 0.52) { T.struck = true; T.st = t; strokes++; Sound.play('putt'); }
+        if (!T.struck && u >= 0.52) { T.struck = true; T.st = t; strokes++; Sound.play('putt', { power: 0.08 }); }
       }
     }
     if (T.struck) {
@@ -754,7 +972,7 @@ const Game = (() => {
     banner = { t: 0, dur: score === 1 ? 4 : 2.4, big: name + (d < 0 || score === 1 ? '!' : ''), small: pickedUp ? 'MAX STROKES' : score + ' STROKES', color: scoreColor(score, par), huge: score === 1 };
     if (!pickedUp && shotStart) {
       if (score === 1) { award('holeInOne'); flash = 1; shake = 1.2; Sound.play('ace'); confettiBurst(260); fireworks(10); }
-      else if (d <= -2) { award('firstEagle'); confettiBurst(160); fireworks(4); Sound.play('cheer'); }
+      else if (d <= -2) { award('firstEagle'); confettiBurst(160); fireworks(4); Sound.play('cheer', { big: true }); }
       else if (d === -1) { award('firstBirdie'); confettiBurst(90); Sound.play('cheer'); }
       if (!shotStart.putting && shotStart.lie !== SURF.GREEN && score > 1) award('chipIn'), addCoins(C.chipIn);
       if (shotStart.putting && shotStart.dist >= 10) award('longPutt');
@@ -856,6 +1074,7 @@ const Game = (() => {
     if (rankUp) rankUp.t += dt;
     if (screen === 'menu') { menuT += dt; return; }
     if (screen !== 'play' || !hole || paused) return;
+    updatePlan();
     if (phase === 'aim') {
       phaseT += dt;
       // keyboard aim / held aim buttons
@@ -1219,8 +1438,9 @@ const Game = (() => {
       ballVisible: (phase !== 'holed' && phase !== 'card' && phase !== 'end' && !(phase === 'hazard' && lastShot && lastShot.hazard === 'water')) || (sinkAt >= 0 && time - sinkAt < 0.3 && distTo(ball, hole.pin) < 0.3),
       ballSink: sinkAt >= 0 && distTo(ball, hole.pin) < 0.3 ? Math.min(1, (time - sinkAt) / 0.3) : 0,   // round sprite drops through the cup mouth
       golfer: golferShown, particles,
-      reticle: (phase === 'aim' || phase === 'swing') && !setup.putting ? setup.reticle : null,
-      aimPath: (phase === 'aim' || phase === 'swing') && !setup.putting && setup.pred ? setup.pred.path : null,
+      holo: holoScene(),
+      reticle: (phase === 'aim' || phase === 'swing') && !setup.putting && !holoOn() ? setup.reticle : null,   // the hologram has its own landing ring
+      aimPath: (phase === 'aim' || phase === 'swing') && !setup.putting && setup.pred && !holoOn() ? setup.pred.path : null,
       puttLine: (phase === 'aim' || phase === 'swing') && setup.putting ? setup.puttLine : null,
       slopes: setup.putting && (showSetup || phase === 'flight'),
       cup: setup.putting || distTo(cam, hole.pin) < 40,
@@ -1361,6 +1581,7 @@ const Game = (() => {
     setup.aim = Math.atan2(wx - ball.x, wy - ball.y);
     setup.aimManual = true;
     birds.target = { x: wx, y: wy, d };
+    setup.planTarget = { x: wx, y: wy };   // the blue line now stops the ball here
     if (release && round.mode !== 'range') {
       let best = setup.club, bd = 1e9;
       for (let i = 0; i < PUTTER; i++) {
@@ -1455,11 +1676,24 @@ const Game = (() => {
       const rp = P(ret.x, ret.y);
       const rr = Math.max(4, ret.r * m.sc);
       R.ring(rp[0], rp[1], rr, COL.gold, 3); R.ring(rp[0], rp[1], rr + 1, COL.gold, 3);
-      R.pline(rp[0], rp[1], pp[0], pp[1], '#c8cce0', 2);   // landing -> pin
-      const land = Math.round(distTo(ball, ret)), left2 = Math.round(distTo(ret, pin));
+      const land = Math.round(distTo(ball, ret));
       lab('LAND ' + land + 'Y', rp[0] + Math.max(8, ret.r * m.sc) + fs * 2, rp[1] - fs * 4, COL.gold, 'left');
-      const mx = (rp[0] + pp[0]) / 2, my = (rp[1] + pp[1]) / 2;
-      if (left2 > 3) lab(left2 + 'Y TO PIN', mx + fs * 4, my, COL.text, 'left');
+      if (setup.plan && rollOutShown()) {
+        // roll-out: dotted line from the landing spot to where the ball stops, and a ring there
+        const sm = setup.plan.sim; let acc = 0;
+        ctx.fillStyle = DATA.PREVIEW.color;
+        for (let i = 1; i < sm.ground.length; i++) {
+          const a = P(sm.ground[i - 1].x, sm.ground[i - 1].y), b = P(sm.ground[i].x, sm.ground[i].y), n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1])));
+          for (let k = 0; k < n; k++, acc++) if (acc % 3 === 0) ctx.fillRect(Math.round(a[0] + (b[0] - a[0]) * k / n) - 1, Math.round(a[1] + (b[1] - a[1]) * k / n) - 1, 2, 2);
+        }
+        const r0 = P(sm.rest.x, sm.rest.y), off = Math.round(distTo(sm.rest, pin));
+        R.ring(r0[0], r0[1], 3, DATA.PREVIEW.color, 2);
+        lab(off <= 1 ? 'STOPS AT PIN' : 'STOPS ' + off + 'Y FROM PIN', r0[0] + fs * 4, r0[1] + fs * 4, DATA.PREVIEW.color, 'left');
+      } else {
+        R.pline(rp[0], rp[1], pp[0], pp[1], '#c8cce0', 2);   // landing -> pin
+        const left2 = Math.round(distTo(ret, pin)), mx = (rp[0] + pp[0]) / 2, my = (rp[1] + pp[1]) / 2;
+        if (left2 > 3) lab(left2 + 'Y TO PIN', mx + fs * 4, my, COL.text, 'left');
+      }
     }
     if (birds.target) {
       const tp = P(birds.target.x, birds.target.y);
@@ -1528,24 +1762,23 @@ const Game = (() => {
     R.panel(x - fs * 2, y - fs * 2, mw + fs * 4, mh + fs * 4, { unit: fs });
     const ctx = R.ctx;
     ctx.fillStyle = 'rgba(255,90,90,0.35)'; ctx.fillRect(x, y, mw, mh - fullH);
-    const p = swing.power;
-    const ph = Math.min(p, om) * fullH;
+    const p = swing.power, mp = pullOf(p);   // the meter follows your pull; the curve is applied after
+    const ph = Math.min(mp, om) * fullH;
     const col = p > 1 ? COL.bad : p > 0.92 ? COL.gold : COL.good;
     ctx.fillStyle = col; ctx.fillRect(x, y + mh - ph, mw, ph);
     ctx.fillStyle = '#fff'; ctx.fillRect(x - fs, y + mh - fullH, mw + fs * 2, Math.max(2, fs / 2));
     // target tick: power to reach the pin
     if (!setup.putting) {
-      const c = CLUBS[setup.club];
-      const full = setup.pred ? setup.pred.carry : c.carry;
-      const need = distTo(ball, hole.pin) / Math.max(1, full);
-      if (need < 1) { const ty = y + mh - need * fullH; ctx.fillStyle = COL.blue; ctx.fillRect(x - fs * 2, ty, mw + fs * 4, Math.max(2, fs / 2)); }
+      // blue line: the power that STOPS the ball at the target, roll included (see solvePlan)
+      const need = setup.plan && setup.plan.reach ? setup.plan.power : 2;
+      if (need <= 1) { const ty = y + mh - pullOf(need) * fullH; ctx.fillStyle = COL.blue; ctx.fillRect(x - fs * 2, ty, mw + fs * 4, Math.max(2, fs / 2)); }
     } else {
       const need = distTo(ball, hole.pin) / PT.maxDistYd;
       if (need < om) { const ty = y + mh - need * fullH; ctx.fillStyle = COL.blue; ctx.fillRect(x - fs * 2, ty, mw + fs * 4, Math.max(2, fs / 2)); }
     }
-    { const pt = Math.round(p * 100) + '%'; T(pt, Math.min(x + mw / 2, W - L.safe.right - 2 - R.measure(pt, fs) / 2), y - fs * 11, fs, col, 'center'); }
+    { const pt = Math.round(mp * 100) + '%'; T(pt, Math.min(x + mw / 2, W - L.safe.right - 2 - R.measure(pt, fs) / 2), y - fs * 11, fs, col, 'center'); }
     if (setup.putting) T(Math.round(PT.maxDistYd * Math.min(p, om) * 3) + ' FT', x + mw / 2, y + mh + fs * 4, fs, COL.text, 'center');
-    else T(Math.round((setup.pred ? setup.pred.carry : CLUBS[setup.club].carry) * Math.min(p, 1)) + 'Y', x + mw / 2, y + mh + fs * 4, fs, COL.text, 'center');
+    else T(Math.round(setup.live && swing.phase === 'back' ? setup.live.carry : (setup.pred ? setup.pred.fullCarry : CLUBS[setup.club].carry) * Math.min(p, 1)) + 'Y', x + mw / 2, y + mh + fs * 4, fs, COL.text, 'center');
     // swipe trace
     if (swing.mode === 'touch') {
       const d = fs;   // dot size = one font pixel
@@ -1692,16 +1925,18 @@ const Game = (() => {
     const { W, H, fs, btn } = L;
     R.ctx.fillStyle = 'rgba(5,6,20,0.6)'; R.ctx.fillRect(0, 0, W, H);
     const w = Math.min(W - 40, 220 * fs / 2 + 40), x = W / 2 - w / 2;
-    const h = btn * 4 + fs * 38, y = H / 2 - h / 2;   // title + 4 buttons (RESUME, SOUND, QUIT, ARCADE)
+    const h = btn * 5 + fs * 42, y = H / 2 - h / 2;   // title + 5 buttons (RESUME, SOUND, PREVIEW, QUIT, ARCADE)
     R.panel(x, y, w, h, { unit: fs, fill: 'rgba(12,16,38,0.95)' });
     T('PAUSED', W / 2, y + fs * 5, L.ty.head, COL.gold, 'center');
     let by = y + fs * 20;
     button('resume', x + fs * 6, by, w - fs * 12, btn, 'RESUME', { active: true, onClick: () => { paused = false; } }); by += btn + fs * 4;
     button('sound', x + fs * 6, by, w - fs * 12, btn, 'SOUND: ' + (save.settings.sound ? 'ON' : 'OFF'), { onClick: toggleSound }); by += btn + fs * 4;
+    { const t = 'SHOT PREVIEW: ' + (save.settings.holo ? 'ON' : 'OFF');
+      button('holo', x + fs * 6, by, w - fs * 12, btn, t, { size: R.measure(t, fs) > w - fs * 16 ? L.ty.tiny : fs, onClick: () => { save.settings.holo = !save.settings.holo; persist(); } }); by += btn + fs * 4; }
     button('quit', x + fs * 6, by, w - fs * 12, btn, 'QUIT TO MENU', { onClick: () => { paused = false; screen = 'menu'; round = null; } }); by += btn + fs * 4;
     button('arcade', x + fs * 6, by, w - fs * 12, btn, '{ ARCADE', { onClick: goArcade });
   }
-  function toggleSound() { save.settings.sound = !save.settings.sound; persist(); if (save.settings.sound) { Sound.ensure(); Sound.play('coin'); } }
+  function toggleSound() { save.settings.sound = !save.settings.sound; save.settings.soundHint = true; persist(); if (save.settings.sound) { Sound.ensure(); Sound.play('coin'); } }
   // back to the Pocket Arcade hub. Full URL so it also works when the game is opened as a local file. Saves first.
   const ARCADE_URL = 'https://nicobrand06.github.io/';
   function goArcade() { persist(); location.href = ARCADE_URL; }
@@ -2053,9 +2288,28 @@ const Game = (() => {
     button('rankOk', W / 2 - w * 0.3, y + h - btn - fs * 4, w * 0.6, btn, 'CONTINUE', { active: true, onClick: () => { rankUp = null; } });
   }
 
+  // first launch only: a small "sound on" hint under the SND button (gone once sound is toggled or a round starts)
+  function drawSoundHint() {
+    if (screen !== 'menu' || save.settings.sound || save.settings.soundHint) return;
+    const b = uiButtons.find(u => u.id === 'snd'); if (!b) return;
+    const { fs, pad } = L, ty = L.ty.tiny, txt = 'SOUND ON FOR THE FULL EXPERIENCE';
+    const tw = R.measure(txt, ty), u = Math.max(1, ty), iw = 9 * u, w = tw + iw + fs * 8, h = 7 * ty + fs * 6;
+    const x = Math.round(b.x), y = Math.round(b.y + b.h + pad * 0.6), ctx = R.ctx;
+    const bob = Math.round(Math.sin(time * 4) * u);
+    R.panel(x, y + bob, w, h, { unit: fs, fill: 'rgba(40,30,70,0.95)', border: COL.gold });
+    ctx.fillStyle = COL.gold; ctx.fillRect(x + Math.round(b.w / 2) - u, y + bob - 2 * u, 2 * u, 2 * u);   // little notch pointing at the button
+    // speaker icon in pixels: box + cone + two sound waves
+    const ix = x + fs * 4, iy = y + bob + Math.round(h / 2 - 3.5 * u);
+    ctx.fillStyle = COL.text;
+    ctx.fillRect(ix, iy + 2 * u, 2 * u, 3 * u); ctx.fillRect(ix + 2 * u, iy + u, u, 5 * u); ctx.fillRect(ix + 3 * u, iy, u, 7 * u);
+    ctx.fillStyle = COL.gold;
+    ctx.fillRect(ix + 5 * u, iy + 2 * u, u, 3 * u); ctx.fillRect(ix + 7 * u, iy + u, u, 5 * u);
+    T(txt, ix + iw + fs * 2, y + bob + h / 2 - 3.5 * ty, ty, COL.text);
+  }
   function drawOverlays() {
     const { W, H, fs } = L;
     const ctx = R.ctx;
+    drawSoundHint();
     // banner
     if (banner) {
       const b = banner, t = b.t;
@@ -2173,7 +2427,13 @@ const Game = (() => {
     layout();
     ensureMenuCourse();
     const ld = document.getElementById('loading'); if (ld) ld.remove();
-    if (DEBUG) window.__pt = { box: id => { const b = uiButtons.find(b => b.id === id); return b ? { x: b.x, y: b.y, w: b.w, h: b.h, ps: R.PS } : null; }, ids: () => uiButtons.map(b => b.id), btn: id => { const b = uiButtons.find(b => b.id === id); return b ? [(b.x + b.w / 2) * R.PS, (b.y + b.h / 2) * R.PS] : null; }, get shot() { return debugShot; }, get last() { return lastShot; }, get ball() { return ball; }, get phase() { return phase; }, get setup() { return setup; }, get anim() { return anim; }, get strokes() { return strokes; }, get birds() { return birds; }, get tapIn() { return tapIn; }, get react() { return react; }, get save() { return save; }, get rankUp() { return rankUp; }, get fps() { return fps; }, openGallery };
+    if (DEBUG) window.__pt = { box: id => { const b = uiButtons.find(b => b.id === id); return b ? { x: b.x, y: b.y, w: b.w, h: b.h, ps: R.PS } : null; }, ids: () => uiButtons.map(b => b.id), btn: id => { const b = uiButtons.find(b => b.id === id); return b ? [(b.x + b.w / 2) * R.PS, (b.y + b.h / 2) * R.PS] : null; }, get shot() { return debugShot; }, get last() { return lastShot; }, get ball() { return ball; }, get phase() { return phase; }, get setup() { return setup; }, get anim() { return anim; }, get strokes() { return strokes; }, get birds() { return birds; }, get tapIn() { return tapIn; }, get react() { return react; }, get save() { return save; }, get rankUp() { return rankUp; }, get fps() { return fps; }, get planMs() { return planMs; }, sound: Sound, simShot, openGallery,
+      // place the ball d yards short of the pin (straight down the range line) with a club; swing at an exact power
+      place: (d, clubId, o) => { o = o || {}; ball.x = hole.pin.x; ball.y = hole.pin.y - d; setupShot(); setup.putting = false; setup.club = CLUBS.findIndex(c => c.id === clubId); setup.aim = Math.atan2(hole.pin.x - ball.x, hole.pin.y - ball.y); setup.aimManual = true; setup.spin = o.spin || 0; setup.shapeV = o.v || 0; setup.plan = null; updatePrediction(); return setup.plan; },
+      // real hole: ball d yards from the pin toward the tee, auto aim (wind/slope corrected), club forced
+      placeHole: (d, clubId) => { const ux = -hole.pin.x, uy = -hole.pin.y, l = Math.hypot(ux, uy); ball.x = hole.pin.x + ux / l * d; ball.y = hole.pin.y + uy / l * d; strokes = 0; setupShot(); setup.putting = false; setup.club = CLUBS.findIndex(c => c.id === clubId); setup.aimManual = false; setup.plan = null; autoAim(); return setup.plan; },
+      get wind() { return hole.wind; }, get pin() { return hole.pin; }, get lie() { return setup.lie; },
+      hit: (p, te, path) => resolveSwing({ power: p, te: te || 0, rawPath: path || 0, tempoSpeed: 8, downTime: 0.1, pause: 0 }) };
     requestAnimationFrame(frame);
   }
 
